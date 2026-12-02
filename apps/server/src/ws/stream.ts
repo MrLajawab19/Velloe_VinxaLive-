@@ -1,0 +1,363 @@
+import crypto from "node:crypto";
+import {
+  ClientWsMessageSchema,
+  MeetingIdParamsSchema,
+  type ServerWsMessage,
+  type SttResult,
+} from "@vinxa/shared";
+import type { FastifyInstance } from "fastify";
+import type { MeetingRepository } from "../db/repository.js";
+import type { ServerEnv } from "../env.js";
+import type { SttProvider, SttSession } from "../providers/stt.js";
+import { sendApiError } from "../routes/meetings.js";
+
+const MAX_AUDIO_FRAME_BYTES = 64 * 1024;
+const WS_READY_STATE_OPEN = 1;
+
+/**
+ * Normalizes provider speaker IDs to "Speaker 1", "Speaker 2", ... in order of first appearance.
+ */
+export class SpeakerNormalizer {
+  private readonly map = new Map<string, string>();
+  private nextIndex = 1;
+
+  normalize(rawSpeaker?: string): string {
+    const key = rawSpeaker?.trim();
+    if (!key) {
+      return "Speaker 1";
+    }
+    const existing = this.map.get(key);
+    if (existing) {
+      return existing;
+    }
+    const label = `Speaker ${this.nextIndex++}`;
+    this.map.set(key, label);
+    return label;
+  }
+}
+
+function rawDataToBuffer(data: unknown): Buffer {
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data as Buffer[]);
+  }
+  if (data instanceof ArrayBuffer) {
+    return Buffer.from(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return Buffer.from(String(data), "utf-8");
+}
+
+function sendWs(
+  socket: { readyState: number; send(data: string): void },
+  message: ServerWsMessage,
+): void {
+  if (socket.readyState === WS_READY_STATE_OPEN) {
+    socket.send(JSON.stringify(message));
+  }
+}
+
+export interface StreamRouteOptions {
+  env: ServerEnv;
+  createSttProvider: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
+}
+
+/**
+ * Registers the live meeting transcription WebSocket route at /ws/meetings/:id/stream.
+ */
+export function registerMeetingStreamRoute(
+  app: FastifyInstance,
+  repo: MeetingRepository,
+  options: StreamRouteOptions,
+): void {
+  const activeStreams = new Set<string>();
+
+  app.get(
+    "/ws/meetings/:id/stream",
+    {
+      websocket: true,
+      preValidation: async (request, reply) => {
+        const origin = request.headers.origin;
+        if (origin !== undefined && origin !== options.env.WEB_ORIGIN) {
+          return sendApiError(reply, 403, "forbidden_origin", "WebSocket origin not allowed");
+        }
+
+        const params = MeetingIdParamsSchema.safeParse(request.params);
+        if (!params.success) {
+          return sendApiError(reply, 400, "validation_error", "Invalid meeting id");
+        }
+
+        const meetingId = params.data.id;
+        const meeting = repo.getMeeting(meetingId);
+        if (!meeting) {
+          return sendApiError(reply, 404, "not_found", "Meeting not found");
+        }
+        if (meeting.status !== "recording") {
+          return sendApiError(
+            reply,
+            409,
+            "invalid_state",
+            `Meeting is in "${meeting.status}" status and cannot stream`,
+          );
+        }
+        if (activeStreams.has(meetingId)) {
+          return sendApiError(
+            reply,
+            409,
+            "stream_active",
+            "Another stream is already active for this meeting",
+          );
+        }
+      },
+    },
+    (socket, request) => {
+      const params = MeetingIdParamsSchema.safeParse(request.params);
+      if (!params.success) {
+        socket.close(1008, "Invalid meeting id");
+        return;
+      }
+
+      const meetingId = params.data.id;
+      if (activeStreams.has(meetingId)) {
+        socket.close(1008, "Stream already active");
+        return;
+      }
+
+      activeStreams.add(meetingId);
+
+      const existing = repo.getMeeting(meetingId);
+      if (!existing || existing.status !== "recording") {
+        activeStreams.delete(meetingId);
+        socket.close(1008, "Meeting not recording");
+        return;
+      }
+
+      const normalizer = new SpeakerNormalizer();
+      let started = false;
+      let starting = false;
+      let session: SttSession | null = null;
+      let segmentIdx = existing.segments.length;
+      let currentTurnId = crypto.randomUUID();
+      let finalizePromise: Promise<void> | null = null;
+
+      app.log.info({ meetingId, event: "ws_connected" }, "Meeting stream connected");
+
+      const finalize = async (reason: "stop" | "close" | "error"): Promise<void> => {
+        if (finalizePromise) {
+          return finalizePromise;
+        }
+
+        finalizePromise = (async () => {
+          try {
+            repo.setStatus(meetingId, "finalizing");
+            app.log.info({ meetingId, state: "finalizing", reason }, "Finalizing meeting stream");
+
+            if (session) {
+              const activeSession = session;
+              session = null;
+              await activeSession.close();
+            }
+
+            const endedAt = new Date().toISOString();
+            const latest = repo.getMeeting(meetingId);
+            const startedMs = latest ? Date.parse(latest.startedAt) : Date.now();
+            const durationMs = Number.isFinite(startedMs)
+              ? Math.max(0, Date.parse(endedAt) - startedMs)
+              : 0;
+
+            // TODO(Phase 4): invoke LlmProvider to generate summary, decisions, and actionItems.
+            repo.finalizeMeeting(meetingId, {
+              endedAt,
+              durationMs,
+              status: "done",
+            });
+            app.log.info({ meetingId, state: "done", durationMs }, "Meeting stream finalized");
+
+            if (reason === "stop" && socket.readyState === WS_READY_STATE_OPEN) {
+              sendWs(socket, { type: "status", state: "done" });
+              socket.close(1000, "Recording stopped");
+            }
+          } finally {
+            activeStreams.delete(meetingId);
+          }
+        })();
+
+        return finalizePromise;
+      };
+
+      const attachSessionListeners = (sttSession: SttSession): void => {
+        sttSession.on("partial", (result: SttResult) => {
+          if (finalizePromise) {
+            return;
+          }
+          const speaker = normalizer.normalize(result.speaker);
+          sendWs(socket, {
+            type: "partial",
+            id: currentTurnId,
+            speaker,
+            text: result.text,
+            startMs: result.startMs,
+            endMs: result.endMs,
+          });
+        });
+
+        sttSession.on("final", (result: SttResult) => {
+          const speaker = normalizer.normalize(result.speaker);
+          const saved = repo.insertSegment({
+            meetingId,
+            idx: segmentIdx++,
+            speaker,
+            startMs: result.startMs,
+            endMs: result.endMs,
+            text: result.text,
+          });
+          currentTurnId = crypto.randomUUID();
+          if (socket.readyState === WS_READY_STATE_OPEN) {
+            sendWs(socket, {
+              type: "final",
+              id: saved.id,
+              speaker: saved.speaker,
+              text: saved.text,
+              startMs: saved.startMs,
+              endMs: saved.endMs,
+            });
+          }
+        });
+
+        sttSession.on("error", (err: Error) => {
+          app.log.error({ meetingId, error: err.message }, "STT session error");
+          sendWs(socket, {
+            type: "status",
+            state: "error",
+            message: err.message || "Speech recognition error",
+          });
+        });
+
+        sttSession.on("close", () => {
+          if (session === sttSession) {
+            session = null;
+          }
+        });
+      };
+
+      // Attach socket listeners synchronously so no initial messages or errors are lost.
+      socket.on("error", (err: Error) => {
+        app.log.error({ meetingId, error: err.message }, "WebSocket transport error");
+        void finalize("error");
+      });
+
+      socket.on("close", () => {
+        app.log.info({ meetingId, event: "ws_closed" }, "Meeting stream disconnected");
+        void finalize("close");
+      });
+
+      socket.on("message", async (rawData: unknown, isBinary: boolean) => {
+        if (finalizePromise) {
+          return;
+        }
+
+        if (isBinary) {
+          const chunk = rawDataToBuffer(rawData);
+          if (chunk.byteLength > MAX_AUDIO_FRAME_BYTES) {
+            app.log.warn(
+              { meetingId, byteLength: chunk.byteLength },
+              "Rejected oversized binary audio frame",
+            );
+            sendWs(socket, {
+              type: "status",
+              state: "error",
+              message: "Audio frame exceeds 64 KB limit",
+            });
+            socket.close(1009, "Audio frame exceeds 64 KB limit");
+            void finalize("error");
+            return;
+          }
+
+          if (!started || !session) {
+            return;
+          }
+
+          app.log.debug({ meetingId, byteLength: chunk.byteLength }, "Forwarded audio chunk");
+          session.sendAudio(chunk);
+          return;
+        }
+
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawDataToBuffer(rawData).toString("utf-8"));
+        } catch {
+          sendWs(socket, {
+            type: "status",
+            state: "error",
+            message: "Invalid JSON message",
+          });
+          return;
+        }
+
+        const parsedMsg = ClientWsMessageSchema.safeParse(parsedJson);
+        if (!parsedMsg.success) {
+          sendWs(socket, {
+            type: "status",
+            state: "error",
+            message: "Invalid WebSocket message format",
+          });
+          return;
+        }
+
+        const msg = parsedMsg.data;
+        if (msg.type === "start") {
+          if (started || starting) {
+            sendWs(socket, {
+              type: "status",
+              state: "error",
+              message: "Stream already started",
+            });
+            return;
+          }
+
+          starting = true;
+          sendWs(socket, { type: "status", state: "connecting" });
+          app.log.info({ meetingId, state: "connecting", language: msg.language }, "Starting STT");
+
+          try {
+            const sttProvider = options.createSttProvider(options.env);
+            const created = await sttProvider.createSession({ language: msg.language });
+
+            if (finalizePromise || socket.readyState !== WS_READY_STATE_OPEN) {
+              await created.close();
+              return;
+            }
+
+            session = created;
+            started = true;
+            starting = false;
+            attachSessionListeners(created);
+
+            sendWs(socket, { type: "ready" });
+            sendWs(socket, { type: "status", state: "live" });
+            app.log.info({ meetingId, state: "live", provider: sttProvider.name }, "Stream live");
+          } catch (err) {
+            starting = false;
+            const message =
+              err instanceof Error ? err.message : "Failed to initialize speech-to-text";
+            app.log.error({ meetingId, error: message }, "Failed to start STT session");
+            sendWs(socket, { type: "status", state: "error", message });
+            if (socket.readyState === WS_READY_STATE_OPEN) {
+              socket.close(1011, "STT initialization failed");
+            }
+            await finalize("error");
+          }
+          return;
+        }
+
+        if (msg.type === "stop") {
+          await finalize("stop");
+        }
+      });
+    },
+  );
+}

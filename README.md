@@ -2,7 +2,7 @@
 
 Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 
-> Phase 0 scaffold: monorepo workspaces, shared zod protocol/types, Fastify server with mock STT/LLM providers, and minimal Next.js frontend checking `/api/health`.
+> Phase 2: live transcription with mock STT provider, consent capture flow, WebSocket streaming, and stream simulator.
 
 ## Prerequisites
 
@@ -53,8 +53,22 @@ npm run dev
 | `npm run lint`      | Run ESLint across the monorepo                             |
 | `npm test`          | Run Vitest across all workspace projects                   |
 | `npm run build`     | Build `packages/shared`, `apps/server`, and `apps/web`     |
-| `npm run sim`       | Placeholder (`not implemented yet`, Phase 2)               |
+| `npm run sim`       | Stream `fixtures/sample.wav` over WebSocket and verify DB  |
 | `npm run seed`      | Placeholder (`not implemented yet`, Phase 6)               |
+
+## Stream Simulator
+
+With `npm run dev` running in one terminal, stream the 10-second 16 kHz mono PCM16 fixture over the live WebSocket path:
+
+```bash
+npm run sim
+```
+
+You can also pass a custom 16 kHz mono PCM16 WAV file:
+
+```bash
+npm run sim -- fixtures/sample.wav
+```
 
 ## Repository Layout
 
@@ -62,5 +76,6 @@ npm run dev
 - `apps/server` — Fastify + `@fastify/websocket` + provider adapters
 - `apps/stt-sidecar` — Placeholder for optional local Whisper sidecar (Phase 3b)
 - `packages/shared` — Shared zod schemas and TypeScript types (`@vinxa/shared`)
-- `fixtures/` — Sample conversation transcript for the mock STT provider
-- `docs/` — Project documentation (`DEPENDENCIES.md`)
+- `fixtures/` — Sample conversation transcript and `sample.wav` for mock/simulator runs
+- `scripts/` — Stream simulator (`simulate-stream.ts`) and WAV fixture generator
+- `docs/` — Project documentation (`DEPENDENCIES.md`, `MANUAL_TEST.md`)

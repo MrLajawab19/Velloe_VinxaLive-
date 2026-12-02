@@ -184,12 +184,21 @@ function resolveAudioPathWithinDir(audioDir: string, relativeAudioPath: string):
   return target;
 }
 
+export interface FinalizeMeetingInput {
+  endedAt: string;
+  durationMs: number;
+  status?: MeetingStatus;
+}
+
 export interface MeetingRepository {
   createMeeting(input: CreateMeetingInput): Meeting;
   getMeeting(id: string): MeetingDetail | null;
   listMeetings(): Meeting[];
   updateMeeting(id: string, patch: UpdateMeetingInput): MeetingDetail | null;
   insertSegment(input: InsertSegmentInput): MeetingSegment;
+  setStatus(meetingId: string, status: MeetingStatus): boolean;
+  finalizeMeeting(meetingId: string, input: FinalizeMeetingInput): boolean;
+  recoverStaleMeetings(): number;
   setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null;
   indexMeeting(meetingId: string): void;
   searchMeetings(rawQuery: string): SearchHit[];
@@ -322,6 +331,22 @@ export function createMeetingRepository(
     DELETE FROM meetings WHERE id = ?
   `);
 
+  const stmtSetStatus = db.prepare(`
+    UPDATE meetings SET status = ? WHERE id = ?
+  `);
+
+  const stmtFinalizeMeeting = db.prepare(`
+    UPDATE meetings SET ended_at = ?, duration_ms = ?, status = ? WHERE id = ?
+  `);
+
+  const stmtFindStaleMeetings = db.prepare(`
+    SELECT id, started_at FROM meetings WHERE status IN ('recording', 'finalizing')
+  `);
+
+  const stmtGetMaxSegmentEndMs = db.prepare(`
+    SELECT MAX(end_ms) AS max_end_ms FROM segments WHERE meeting_id = ?
+  `);
+
   function loadMeetingDetail(row: RawMeetingRow): MeetingDetail {
     const meeting = mapMeetingRow(row);
     const segments = (stmtGetSegments.all(meeting.id) as RawSegmentRow[]).map(mapSegmentRow);
@@ -451,6 +476,45 @@ export function createMeetingRepository(
         endMs: input.endMs,
         text: input.text,
       };
+    },
+
+    setStatus(meetingId: string, status: MeetingStatus): boolean {
+      const validated = MeetingStatusSchema.parse(status);
+      const info = stmtSetStatus.run(validated, meetingId);
+      return info.changes > 0;
+    },
+
+    finalizeMeeting(meetingId: string, input: FinalizeMeetingInput): boolean {
+      const status = MeetingStatusSchema.parse(input.status ?? "done");
+      const info = stmtFinalizeMeeting.run(
+        input.endedAt,
+        Math.max(0, Math.round(input.durationMs)),
+        status,
+        meetingId,
+      );
+      return info.changes > 0;
+    },
+
+    recoverStaleMeetings(): number {
+      const tx = db.transaction((): number => {
+        const stale = stmtFindStaleMeetings.all() as Array<{ id: string; started_at: string }>;
+        for (const row of stale) {
+          const seg = stmtGetMaxSegmentEndMs.get(row.id) as { max_end_ms: number | null };
+          const startedMs = Date.parse(row.started_at);
+          if (seg.max_end_ms !== null && Number.isFinite(startedMs)) {
+            const endedAt = new Date(startedMs + seg.max_end_ms).toISOString();
+            stmtFinalizeMeeting.run(endedAt, seg.max_end_ms, "done", row.id);
+          } else {
+            const now = new Date().toISOString();
+            const durationMs = Number.isFinite(startedMs)
+              ? Math.max(0, Date.parse(now) - startedMs)
+              : 0;
+            stmtFinalizeMeeting.run(now, durationMs, "done", row.id);
+          }
+        }
+        return stale.length;
+      });
+      return tx();
     },
 
     setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null {

@@ -16,7 +16,7 @@ export default defineConfig([
     "apps/web/next-env.d.ts",
   ]),
   {
-    files: ["apps/server/**/*.ts", "packages/shared/**/*.ts", "*.{js,mjs,ts}"],
+    files: ["apps/server/**/*.ts", "packages/shared/**/*.ts", "scripts/**/*.ts", "*.{js,mjs,ts}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     rules: {
       "@typescript-eslint/no-unused-vars": [
@@ -26,7 +26,18 @@ export default defineConfig([
     },
   },
   {
+    files: ["apps/web/public/audio-processor.js"],
+    languageOptions: {
+      globals: {
+        AudioWorkletProcessor: "readonly",
+        registerProcessor: "readonly",
+        sampleRate: "readonly",
+      },
+    },
+  },
+  {
     files: ["apps/web/**/*.{js,jsx,mjs,ts,tsx}"],
+    ignores: ["apps/web/public/audio-processor.js"],
     extends: [nextVitals, nextTs],
     settings: {
       next: {

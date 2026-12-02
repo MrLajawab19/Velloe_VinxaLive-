@@ -18,7 +18,7 @@
     "pretest": "npm run build -w packages/shared",
     "test": "vitest run",
     "build": "npm run build -w packages/shared && npm run build -w apps/server && npm run build -w apps/web",
-    "sim": "node -e \"console.log('not implemented yet')\"",
+    "sim": "tsx scripts/simulate-stream.ts",
     "seed": "node -e \"console.log('not implemented yet')\""
   },
   "devDependencies": {

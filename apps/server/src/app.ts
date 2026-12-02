@@ -7,11 +7,15 @@ import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest }
 import { openDatabase } from "./db/connection.js";
 import { createMeetingRepository, type MeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
+import { createSttProvider } from "./providers/factory.js";
+import type { SttProvider } from "./providers/stt.js";
 import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
+import { registerMeetingStreamRoute } from "./ws/stream.js";
 
 export interface BuildAppOptions {
   db?: Database.Database;
   loggerStream?: Writable;
+  createSttProvider?: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
 }
 
 export interface BuiltApp {
@@ -40,6 +44,7 @@ export async function buildApp(
   const ownsDb = !options.db;
   const db = options.db ?? openDatabase(env.DATABASE_PATH);
   const repo = createMeetingRepository(db, { audioDir: env.AUDIO_DIR });
+  const recoveredCount = repo.recoverStaleMeetings();
 
   const app = Fastify({
     logger: {
@@ -100,11 +105,19 @@ export async function buildApp(
 
   await app.register(websocket);
 
+  if (recoveredCount > 0) {
+    app.log.info({ recoveredCount }, "Recovered stale meetings from previous server run");
+  }
+
   app.get("/api/health", async (): Promise<HealthResponse> => {
     return { status: "ok" };
   });
 
   registerMeetingRoutes(app, repo, { publicBaseUrl: env.PUBLIC_BASE_URL });
+  registerMeetingStreamRoute(app, repo, {
+    env,
+    createSttProvider: options.createSttProvider ?? createSttProvider,
+  });
 
   return app;
 }
