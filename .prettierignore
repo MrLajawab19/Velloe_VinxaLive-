@@ -1,0 +1,10 @@
+node_modules/
+dist/
+build/
+.next/
+out/
+coverage/
+data/
+VINXA_LIVE_SPEC.md
+apps/stt-sidecar/README.md
+package-lock.json

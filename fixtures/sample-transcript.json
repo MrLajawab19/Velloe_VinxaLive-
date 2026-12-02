@@ -1,0 +1,32 @@
+[
+  {
+    "speaker": "Speaker 1",
+    "startMs": 0,
+    "endMs": 3200,
+    "text": "Good morning everyone, let's do a quick sync on Vinxa Live before the demo."
+  },
+  {
+    "speaker": "Speaker 2",
+    "startMs": 3600,
+    "endMs": 7400,
+    "text": "Sounds good. Priya finished the live transcript layout and the recording indicator is ready."
+  },
+  {
+    "speaker": "Speaker 3",
+    "startMs": 7900,
+    "endMs": 11500,
+    "text": "We decided to keep mock providers active by default so the app works offline."
+  },
+  {
+    "speaker": "Speaker 1",
+    "startMs": 12000,
+    "endMs": 15800,
+    "text": "Great decision. Arjun, please verify the export flow before noon today."
+  },
+  {
+    "speaker": "Speaker 2",
+    "startMs": 16200,
+    "endMs": 19500,
+    "text": "On it. I will also test tab audio capture on Chrome and Edge."
+  }
+]

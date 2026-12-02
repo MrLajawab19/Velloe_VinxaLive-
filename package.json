@@ -1,0 +1,36 @@
+{
+  "name": "vinxa-live",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/web",
+    "apps/server",
+    "packages/shared"
+  ],
+  "scripts": {
+    "predev": "npm run build -w packages/shared",
+    "dev": "concurrently --names server,web --prefix-colors cyan,green \"npm run dev -w apps/server\" \"npm run dev -w apps/web\"",
+    "pretypecheck": "npm run build -w packages/shared",
+    "typecheck": "npm run typecheck -w packages/shared && npm run typecheck -w apps/server && npm run typecheck -w apps/web",
+    "lint": "eslint .",
+    "format:check": "prettier --check .",
+    "format": "prettier --write .",
+    "pretest": "npm run build -w packages/shared",
+    "test": "vitest run",
+    "build": "npm run build -w packages/shared && npm run build -w apps/server && npm run build -w apps/web",
+    "sim": "node -e \"console.log('not implemented yet')\"",
+    "seed": "node -e \"console.log('not implemented yet')\""
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/node": "^24.0.0",
+    "concurrently": "^9.1.2",
+    "eslint": "^9.39.1",
+    "eslint-config-next": "^16.4.6",
+    "eslint-config-prettier": "^10.1.5",
+    "prettier": "^3.8.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.56.0",
+    "vitest": "^5.1.2"
+  }
+}
