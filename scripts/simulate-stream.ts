@@ -222,17 +222,35 @@ async function main(): Promise<void> {
 
   await donePromise;
 
-  const detailRes = await fetch(`${baseUrl}/api/meetings/${encodeURIComponent(meetingId)}`);
-  if (!detailRes.ok) {
-    throw new Error(`GET /api/meetings/${meetingId} failed (${detailRes.status})`);
+  // Poll GET /api/meetings/:id up to 60 seconds until background notes generation finishes.
+  const pollDeadline = Date.now() + 60_000;
+  let detail = null;
+  while (Date.now() < pollDeadline) {
+    const detailRes = await fetch(`${baseUrl}/api/meetings/${encodeURIComponent(meetingId)}`);
+    if (!detailRes.ok) {
+      throw new Error(`GET /api/meetings/${meetingId} failed (${detailRes.status})`);
+    }
+    const candidate = MeetingDetailSchema.parse(await detailRes.json());
+    if (candidate.status === "done" || candidate.status === "notes_failed") {
+      detail = candidate;
+      break;
+    }
+    await sleep(500);
   }
 
-  const detail = MeetingDetailSchema.parse(await detailRes.json());
+  if (!detail) {
+    throw new Error("Timed out after 60s waiting for meeting status to leave finalizing.");
+  }
   if (detail.status !== "done") {
-    throw new Error(`Expected final meeting status "done", got "${detail.status}"`);
+    throw new Error(
+      `Expected final meeting status "done", got "${detail.status}" (${detail.lastNotesError ?? "unknown"})`,
+    );
   }
   if (detail.segments.length === 0) {
     throw new Error("Expected at least 1 persisted segment, got 0.");
+  }
+  if (!detail.title.trim() || !detail.summary?.trim()) {
+    throw new Error("Expected generated title and summary to be non-empty.");
   }
 
   let prevStartMs = -1;
@@ -253,6 +271,16 @@ async function main(): Promise<void> {
   console.log(
     `SIM PASS: meeting=${detail.id} status=${detail.status} segments=${detail.segments.length} speakers=${Array.from(speakers).join(", ")}`,
   );
+  console.log(`Title: ${detail.title}`);
+  console.log(`Summary: ${detail.summary}`);
+  console.log(`Decisions (${detail.decisions.length}):`);
+  for (const d of detail.decisions) {
+    console.log(`  - ${d.text}`);
+  }
+  console.log(`Action items (${detail.actionItems.length}):`);
+  for (const a of detail.actionItems) {
+    console.log(`  - ${a.text} [${a.owner ?? "Unassigned"}]`);
+  }
 }
 
 main().catch((err: unknown) => {

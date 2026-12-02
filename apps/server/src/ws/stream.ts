@@ -8,6 +8,7 @@ import {
 import type { FastifyInstance } from "fastify";
 import type { MeetingRepository } from "../db/repository.js";
 import type { ServerEnv } from "../env.js";
+import type { NotesJobManager } from "../notes/pipeline.js";
 import { ResilientSttSession } from "../providers/resilient-stt.js";
 import type { SttProvider, SttSession } from "../providers/stt.js";
 import { sendApiError } from "../routes/meetings.js";
@@ -65,6 +66,7 @@ function sendWs(
 export interface StreamRouteOptions {
   env: ServerEnv;
   createSttProvider: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
+  notesManager: NotesJobManager;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
 }
@@ -176,14 +178,31 @@ export function registerMeetingStreamRoute(
             const durationMs = Number.isFinite(startedMs)
               ? Math.max(0, Date.parse(endedAt) - startedMs)
               : 0;
+            const hasSegments = (latest?.segments.length ?? 0) > 0;
 
-            // TODO(Phase 4): invoke LlmProvider to generate summary, decisions, and actionItems.
-            repo.finalizeMeeting(meetingId, {
-              endedAt,
-              durationMs,
-              status: "done",
-            });
-            app.log.info({ meetingId, state: "done", durationMs }, "Meeting stream finalized");
+            if (!hasSegments) {
+              repo.finalizeMeeting(meetingId, {
+                endedAt,
+                durationMs,
+                status: "done",
+              });
+              app.log.info(
+                { meetingId, state: "done", durationMs, segments: 0 },
+                "Meeting stream finalized without speech",
+              );
+            } else {
+              repo.finalizeMeeting(meetingId, {
+                endedAt,
+                durationMs,
+                status: "finalizing",
+              });
+              repo.indexMeeting(meetingId);
+              options.notesManager.enqueue(meetingId);
+              app.log.info(
+                { meetingId, state: "finalizing", durationMs, segments: latest?.segments.length },
+                "Transcript saved; notes generation queued",
+              );
+            }
 
             if (reason === "stop" && socket.readyState === WS_READY_STATE_OPEN) {
               sendWs(socket, { type: "status", state: "done" });

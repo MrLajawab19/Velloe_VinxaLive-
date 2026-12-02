@@ -13,6 +13,19 @@ type MeetingsState =
   | { status: "ready"; meetings: Meeting[] }
   | { status: "error"; message: string };
 
+function getHomeStatusBadge(status: Meeting["status"]): { label: string; className: string } {
+  switch (status) {
+    case "recording":
+      return { label: "Recording", className: "bg-red-100 text-red-800" };
+    case "finalizing":
+      return { label: "Generating notes", className: "bg-amber-100 text-amber-800" };
+    case "done":
+      return { label: "Ready", className: "bg-emerald-100 text-emerald-800" };
+    case "notes_failed":
+      return { label: "Notes failed", className: "bg-red-100 text-red-800" };
+  }
+}
+
 export default function HomePage() {
   const [health, setHealth] = useState<HealthState>({ status: "loading" });
   const [meetingsState, setMeetingsState] = useState<MeetingsState>({ status: "loading" });
@@ -147,28 +160,33 @@ export default function HomePage() {
 
         {meetingsState.status === "ready" && meetingsState.meetings.length > 0 && (
           <ul className="mt-3 space-y-3">
-            {meetingsState.meetings.map((meeting) => (
-              <li key={meeting.id}>
-                <Link
-                  href={`/meetings/${meeting.id}`}
-                  className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-3.5 shadow-xs transition hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
-                >
-                  <div>
-                    <p className="font-medium text-slate-900">{meeting.title}</p>
-                    <p className="mt-0.5 text-xs text-slate-600">
-                      {new Date(meeting.startedAt).toLocaleString()} &middot; {meeting.source}{" "}
-                      &middot; {meeting.language}
-                      {meeting.durationMs !== null
-                        ? ` · ${formatTimestampMmSs(meeting.durationMs)}`
-                        : ""}
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
-                    {meeting.status}
-                  </span>
-                </Link>
-              </li>
-            ))}
+            {meetingsState.meetings.map((meeting) => {
+              const badge = getHomeStatusBadge(meeting.status);
+              return (
+                <li key={meeting.id}>
+                  <Link
+                    href={`/meetings/${meeting.id}`}
+                    className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-3.5 shadow-xs transition hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                  >
+                    <div>
+                      <p className="font-medium text-slate-900">{meeting.title}</p>
+                      <p className="mt-0.5 text-xs text-slate-600">
+                        {new Date(meeting.startedAt).toLocaleString()} &middot; {meeting.source}{" "}
+                        &middot; {meeting.language}
+                        {meeting.durationMs !== null
+                          ? ` · ${formatTimestampMmSs(meeting.durationMs)}`
+                          : ""}
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium ${badge.className}`}
+                    >
+                      {badge.label}
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>

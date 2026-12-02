@@ -17,16 +17,16 @@ export const MeetingStatusSchema = z.enum(["recording", "finalizing", "done", "n
 export type MeetingStatus = z.infer<typeof MeetingStatusSchema>;
 
 export const ActionItemSchema = z.object({
-  text: z.string().min(1),
-  owner: z.string().min(1).optional(),
+  text: z.string().trim().min(1).max(300),
+  owner: z.string().trim().max(100).optional(),
 });
 export type ActionItem = z.infer<typeof ActionItemSchema>;
 
 export const NotesOutputSchema = z.object({
-  title: z.string().min(1),
-  summary: z.string().min(1),
-  decisions: z.array(z.string()),
-  actionItems: z.array(ActionItemSchema),
+  title: z.string().trim().min(1).max(120),
+  summary: z.string().trim().min(1).max(1500),
+  decisions: z.array(z.string().trim().max(300)).max(20),
+  actionItems: z.array(ActionItemSchema).max(30),
 });
 export type NotesOutput = z.infer<typeof NotesOutputSchema>;
 
@@ -79,6 +79,7 @@ export const MeetingSchema = z.object({
   endedAt: z.string().nullable(),
   durationMs: z.number().nonnegative().nullable(),
   summary: z.string().nullable(),
+  lastNotesError: z.string().nullable().default(null),
   shareToken: z.string().nullable(),
   audioPath: z.string().nullable(),
   createdAt: z.string().min(1),
@@ -137,6 +138,12 @@ export const ShareMeetingResponseSchema = z.object({
   url: z.string().url(),
 });
 export type ShareMeetingResponse = z.infer<typeof ShareMeetingResponseSchema>;
+
+export const RegenerateMeetingResponseSchema = z.object({
+  id: z.string().min(1),
+  status: z.literal("finalizing"),
+});
+export type RegenerateMeetingResponse = z.infer<typeof RegenerateMeetingResponseSchema>;
 
 export const SharedMeetingViewSchema = z.object({
   id: z.string().min(1),

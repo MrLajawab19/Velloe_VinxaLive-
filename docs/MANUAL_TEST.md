@@ -1,4 +1,4 @@
-# Manual Test Checklist (Phase 2 & Phase 3a)
+# Manual Test Checklist (Phase 2, Phase 3a & Phase 4)
 
 Run the app locally with mock providers:
 
@@ -51,3 +51,19 @@ Verify each item in **desktop Chrome** and **desktop Edge**:
 11. **Drop network briefly (reconnect recovery):**
     - With a live streaming provider (or simulated drop), temporarily disconnect the network / drop the upstream STT connection mid-recording.
     - Confirm the `"Reconnecting..."` banner appears, audio buffers locally, and once connectivity returns within 5 attempts the banner clears back to `Status: live` with monotonic timestamps.
+
+## Phase 4: Notes Generation & Regeneration
+
+12. **Automatic background notes after stopping:**
+    - Record at least one final segment and click **Stop recording**.
+    - Confirm the app navigates immediately to `/meetings/[id]` without blocking on the LLM; if still generating, confirm the `"Generating notes..."` spinner polls cleanly and transitions automatically to `"Ready"` (`status: "done"`).
+    - Confirm `/` displays status badges (`Generating notes`, `Ready`, `Notes failed`, `Recording`).
+13. **Structured notes display:**
+    - On `/meetings/[id]` when `status === "done"`, verify the **Summary**, **Decisions** (or `"No decisions were recorded"`), **Action items** (with owner or `"Unassigned"`, or `"No action items were recorded"`), and timestamped transcript render cleanly.
+14. **Empty / zero-segment recording:**
+    - Start a recording and click **Stop recording** before any final transcript segment arrives.
+    - Confirm the meeting finishes directly as `"done"` and displays `"No speech was captured in this recording."` without showing a notes failure.
+15. **Regenerate notes & error recovery:**
+    - Click **Regenerate notes** on a completed meeting (`done`) and confirm it transitions through `"Generating notes..."` back to `"Ready"`.
+    - When a meeting is in `notes_failed`, confirm the transcript remains visible alongside a **Retry notes** button.
+    - If regeneration fails on a meeting that already had good notes (`lastNotesError !== null`), confirm the warning `"Regeneration failed, showing previous notes."` appears while the previous notes remain intact.

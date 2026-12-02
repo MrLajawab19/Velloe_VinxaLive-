@@ -36,11 +36,11 @@ describe("SQLite database & repository", () => {
       expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(db.pragma("secure_delete", { simple: true })).toBe(1);
       expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
-      expect(db.pragma("user_version", { simple: true })).toBe(1);
+      expect(db.pragma("user_version", { simple: true })).toBe(2);
 
       // Running migrations twice must be idempotent.
       expect(() => runMigrations(db)).not.toThrow();
-      expect(db.pragma("user_version", { simple: true })).toBe(1);
+      expect(db.pragma("user_version", { simple: true })).toBe(2);
 
       const repo = createMeetingRepository(db, { audioDir });
       const created = repo.createMeeting({ source: "mic", language: "en" });

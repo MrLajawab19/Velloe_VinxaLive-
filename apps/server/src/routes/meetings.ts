@@ -8,6 +8,7 @@ import {
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodError } from "zod";
 import type { MeetingRepository } from "../db/repository.js";
+import type { NotesJobManager } from "../notes/pipeline.js";
 
 function formatZodError(err: ZodError): string {
   return err.issues
@@ -34,7 +35,7 @@ export function sendApiError(
 export function registerMeetingRoutes(
   app: FastifyInstance,
   repo: MeetingRepository,
-  options: { publicBaseUrl: string },
+  options: { publicBaseUrl: string; notesManager: NotesJobManager },
 ): void {
   app.post("/api/meetings", async (request, reply) => {
     const parsed = CreateMeetingBodySchema.safeParse(request.body);
@@ -85,6 +86,53 @@ export function registerMeetingRoutes(
     }
 
     return updated;
+  });
+
+  app.post("/api/meetings/:id/regenerate", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meetingId = params.data.id;
+    const meeting = repo.getMeeting(meetingId);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+
+    if (
+      meeting.status === "recording" ||
+      meeting.status === "finalizing" ||
+      options.notesManager.isRunning(meetingId)
+    ) {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        `Cannot regenerate notes while meeting is "${meeting.status}" or already processing`,
+      );
+    }
+
+    if (meeting.segments.length === 0) {
+      return sendApiError(
+        reply,
+        400,
+        "validation_error",
+        "Cannot generate notes for a meeting with no transcript segments",
+      );
+    }
+
+    if (options.notesManager.isClosing()) {
+      return sendApiError(reply, 409, "server_closing", "Server is shutting down");
+    }
+
+    repo.setStatus(meetingId, "finalizing");
+    const queued = options.notesManager.enqueue(meetingId);
+    if (!queued) {
+      return sendApiError(reply, 409, "conflict", "Notes generation is already running");
+    }
+
+    return reply.code(202).send({ id: meetingId, status: "finalizing" });
   });
 
   app.post("/api/meetings/:id/share", async (request, reply) => {

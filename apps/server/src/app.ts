@@ -5,9 +5,11 @@ import type { HealthResponse } from "@vinxa/shared";
 import type Database from "better-sqlite3";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest } from "fastify";
 import { openDatabase } from "./db/connection.js";
-import { createMeetingRepository, type MeetingRepository } from "./db/repository.js";
+import { createMeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
-import { createSttProvider } from "./providers/factory.js";
+import { NotesJobManager } from "./notes/pipeline.js";
+import { createLlmProvider, createSttProvider } from "./providers/factory.js";
+import type { LlmProvider } from "./providers/llm.js";
 import type { SttProvider } from "./providers/stt.js";
 import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
 import { registerMeetingStreamRoute } from "./ws/stream.js";
@@ -16,14 +18,13 @@ export interface BuildAppOptions {
   db?: Database.Database;
   loggerStream?: Writable;
   createSttProvider?: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
+  createLlmProvider?: (env: Pick<ServerEnv, "LLM_PROVIDER">) => LlmProvider;
+  notesManager?: NotesJobManager;
+  runStartupNotes?: boolean;
+  notesAttemptTimeoutMs?: number;
+  notesMaxConcurrency?: number;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
-}
-
-export interface BuiltApp {
-  app: FastifyInstance;
-  db: Database.Database;
-  repo: MeetingRepository;
 }
 
 /**
@@ -37,7 +38,7 @@ export function redactShareTokenUrl(rawUrl: string | undefined): string | undefi
 }
 
 /**
- * Builds and configures the Fastify server instance, SQLite connection, and routes.
+ * Builds and configures the Fastify server instance, SQLite connection, notes queue, and routes.
  */
 export async function buildApp(
   env: ServerEnv,
@@ -46,7 +47,7 @@ export async function buildApp(
   const ownsDb = !options.db;
   const db = options.db ?? openDatabase(env.DATABASE_PATH);
   const repo = createMeetingRepository(db, { audioDir: env.AUDIO_DIR });
-  const recoveredCount = repo.recoverStaleMeetings();
+  const recovery = repo.recoverStaleMeetings();
 
   const app = Fastify({
     logger: {
@@ -68,6 +69,18 @@ export async function buildApp(
       },
     },
   });
+
+  const llmFactory = options.createLlmProvider ?? createLlmProvider;
+  const notesManager =
+    options.notesManager ??
+    new NotesJobManager({
+      repo,
+      getLlmProvider: () => llmFactory(env),
+      isDbOpen: () => db.open,
+      logger: app.log,
+      attemptTimeoutMs: options.notesAttemptTimeoutMs,
+      maxConcurrency: options.notesMaxConcurrency,
+    });
 
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",
@@ -101,28 +114,43 @@ export async function buildApp(
 
   await app.register(websocket);
 
-  if (recoveredCount > 0) {
-    app.log.info({ recoveredCount }, "Recovered stale meetings from previous server run");
+  if (recovery.recoveredCount > 0) {
+    app.log.info(
+      { recoveredCount: recovery.recoveredCount, queuedNotes: recovery.notesPendingIds.length },
+      "Recovered stale meetings from previous server run",
+    );
+  }
+
+  if (options.runStartupNotes ?? true) {
+    for (const meetingId of recovery.notesPendingIds) {
+      notesManager.enqueue(meetingId);
+    }
   }
 
   app.get("/api/health", async (): Promise<HealthResponse> => {
     return { status: "ok" };
   });
 
-  registerMeetingRoutes(app, repo, { publicBaseUrl: env.PUBLIC_BASE_URL });
+  registerMeetingRoutes(app, repo, {
+    publicBaseUrl: env.PUBLIC_BASE_URL,
+    notesManager,
+  });
   registerMeetingStreamRoute(app, repo, {
     env,
     createSttProvider: options.createSttProvider ?? createSttProvider,
+    notesManager,
     ...(options.sttBackoffMs ? { sttBackoffMs: options.sttBackoffMs } : {}),
     ...(options.sttMaxBufferBytes ? { sttMaxBufferBytes: options.sttMaxBufferBytes } : {}),
   });
 
-  // Register db.close() after stream routes so active WS finalizations complete before closing SQLite.
-  if (ownsDb) {
-    app.addHook("onClose", async () => {
+  // Wait for active WS finalizations (registered above), then drain/abort pending notes jobs up to 10s,
+  // and only then close SQLite so running jobs never hit a closed DB.
+  app.addHook("onClose", async () => {
+    await notesManager.shutdown(10_000);
+    if (ownsDb && db.open) {
       db.close();
-    });
-  }
+    }
+  });
 
   return app;
 }

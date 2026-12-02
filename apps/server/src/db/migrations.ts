@@ -80,6 +80,15 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 2,
+    name: "add_last_notes_error",
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE meetings ADD COLUMN last_notes_error TEXT;
+      `);
+    },
+  },
 ];
 
 /**

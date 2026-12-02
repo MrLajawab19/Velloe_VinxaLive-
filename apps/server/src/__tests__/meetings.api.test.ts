@@ -399,4 +399,192 @@ describe("Meetings & share REST API", () => {
       await app.close();
     }
   });
+
+  it("validates POST /api/meetings/:id/regenerate errors, non-destructive failure, and clearing lastNotesError", async () => {
+    const { dbPath, audioDir, env } = makeTestHarness();
+    const db = openDatabase(dbPath);
+    const repo = createMeetingRepository(db, { audioDir });
+
+    const zeroSegMeeting = repo.createMeeting({ source: "mic", language: "en" });
+    repo.setStatus(zeroSegMeeting.id, "done");
+
+    const doneMeeting = repo.createMeeting({ source: "mic", language: "en" });
+    repo.insertSegment({
+      meetingId: doneMeeting.id,
+      idx: 0,
+      speaker: "Speaker 1",
+      startMs: 0,
+      endMs: 2500,
+      text: "Priya will coordinate the Friday launch checklist.",
+    });
+    repo.setNotes(doneMeeting.id, {
+      title: "Original Good Title",
+      summary: "Original good summary that must survive a failed regenerate.",
+      decisions: ["Keep existing checklist"],
+      actionItems: [{ text: "Coordinate launch", owner: "Priya" }],
+    });
+    repo.setStatus(doneMeeting.id, "done");
+    const shareToken = repo.createShareToken(doneMeeting.id);
+
+    const failedOnceMeeting = repo.createMeeting({ source: "mic", language: "en" });
+    repo.insertSegment({
+      meetingId: failedOnceMeeting.id,
+      idx: 0,
+      speaker: "Speaker 1",
+      startMs: 0,
+      endMs: 2500,
+      text: "Priya confirmed the staging milestone.",
+    });
+    repo.setStatus(failedOnceMeeting.id, "notes_failed");
+    db.close();
+
+    let mode: "fail" | "succeed" = "fail";
+    let releaseSecondRun: (() => void) | undefined;
+
+    const app = await buildApp(env, {
+      createLlmProvider: () => ({
+        name: "fake-regen-llm",
+        async generateJson() {
+          if (mode === "fail") {
+            throw new SyntaxError("RAW_MODEL_OUTPUT_MUST_NOT_LEAK_XYZ");
+          }
+          if (releaseSecondRun) {
+            await new Promise<void>((resolve) => {
+              const release = releaseSecondRun;
+              releaseSecondRun = undefined;
+              setTimeout(() => {
+                release?.();
+                resolve();
+              }, 35);
+            });
+          }
+          return {
+            title: "Updated Good Title",
+            summary: "Fresh regenerated summary.",
+            decisions: ["Launch Friday morning"],
+            actionItems: [{ text: "Verify staging", owner: "Priya" }],
+          } as never;
+        },
+        async generateText() {
+          return "";
+        },
+      }),
+    });
+
+    try {
+      // 404 for unknown meeting
+      expect(
+        (await app.inject({ method: "POST", url: "/api/meetings/missing/regenerate" })).statusCode,
+      ).toBe(404);
+
+      // Create an active recording meeting after startup so recovery doesn't finalize it first.
+      const createLiveRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic" },
+      });
+      const recordingMeeting = createLiveRes.json() as { id: string };
+
+      // 409 while still recording
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/api/meetings/${recordingMeeting.id}/regenerate`,
+          })
+        ).statusCode,
+      ).toBe(409);
+
+      // 400 when 0 segments exist
+      expect(
+        (await app.inject({ method: "POST", url: `/api/meetings/${zeroSegMeeting.id}/regenerate` }))
+          .statusCode,
+      ).toBe(400);
+
+      // Non-destructive failure on a meeting that already had good notes -> keeps status "done" + old notes, sets lastNotesError
+      const failRegen = await app.inject({
+        method: "POST",
+        url: `/api/meetings/${doneMeeting.id}/regenerate`,
+      });
+      expect(failRegen.statusCode).toBe(202);
+      expect(failRegen.json()).toEqual({ id: doneMeeting.id, status: "finalizing" });
+
+      let afterFail = (
+        await app.inject({ method: "GET", url: `/api/meetings/${doneMeeting.id}` })
+      ).json();
+      for (let i = 0; i < 40 && afterFail.status === "finalizing"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        afterFail = (
+          await app.inject({ method: "GET", url: `/api/meetings/${doneMeeting.id}` })
+        ).json();
+      }
+      expect(afterFail.status).toBe("done");
+      expect(afterFail.title).toBe("Original Good Title");
+      expect(afterFail.summary).toBe(
+        "Original good summary that must survive a failed regenerate.",
+      );
+      expect(afterFail.decisions).toEqual([
+        {
+          id: expect.any(String),
+          meetingId: doneMeeting.id,
+          text: "Keep existing checklist",
+        },
+      ]);
+      expect(afterFail.lastNotesError).toBe("SyntaxError");
+      expect(afterFail.lastNotesError).not.toContain("RAW_MODEL_OUTPUT_MUST_NOT_LEAK_XYZ");
+
+      // Shared view omits internal lastNotesError field
+      const sharedRes = await app.inject({ method: "GET", url: `/api/shared/${shareToken}` });
+      expect(sharedRes.statusCode).toBe(200);
+      expect(Object.hasOwn(sharedRes.json(), "lastNotesError")).toBe(false);
+
+      // Successful regenerate clears lastNotesError and updates notes; concurrent click gets 409
+      mode = "succeed";
+      releaseSecondRun = () => {};
+      const okRegen = await app.inject({
+        method: "POST",
+        url: `/api/meetings/${doneMeeting.id}/regenerate`,
+      });
+      expect(okRegen.statusCode).toBe(202);
+
+      const concurrentRegen = await app.inject({
+        method: "POST",
+        url: `/api/meetings/${doneMeeting.id}/regenerate`,
+      });
+      expect(concurrentRegen.statusCode).toBe(409);
+
+      let afterOk = (
+        await app.inject({ method: "GET", url: `/api/meetings/${doneMeeting.id}` })
+      ).json();
+      for (let i = 0; i < 40 && afterOk.status === "finalizing"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        afterOk = (
+          await app.inject({ method: "GET", url: `/api/meetings/${doneMeeting.id}` })
+        ).json();
+      }
+      expect(afterOk.status).toBe("done");
+      expect(afterOk.title).toBe("Updated Good Title");
+      expect(afterOk.lastNotesError).toBeNull();
+
+      // Retry from notes_failed succeeds -> transitions to done with generated notes
+      const retryFailed = await app.inject({
+        method: "POST",
+        url: `/api/meetings/${failedOnceMeeting.id}/regenerate`,
+      });
+      expect(retryFailed.statusCode).toBe(202);
+      let recovered = (
+        await app.inject({ method: "GET", url: `/api/meetings/${failedOnceMeeting.id}` })
+      ).json();
+      for (let i = 0; i < 40 && recovered.status === "finalizing"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        recovered = (
+          await app.inject({ method: "GET", url: `/api/meetings/${failedOnceMeeting.id}` })
+        ).json();
+      }
+      expect(recovered.status).toBe("done");
+      expect(recovered.title).toBe("Updated Good Title");
+    } finally {
+      await app.close();
+    }
+  });
 });

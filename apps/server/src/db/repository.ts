@@ -28,6 +28,7 @@ interface RawMeetingRow {
   ended_at: string | null;
   duration_ms: number | null;
   summary: string | null;
+  last_notes_error: string | null;
   share_token: string | null;
   audio_path: string | null;
   created_at: string;
@@ -115,6 +116,7 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     endedAt: row.ended_at,
     durationMs: row.duration_ms,
     summary: row.summary,
+    lastNotesError: row.last_notes_error ?? null,
     shareToken: row.share_token,
     audioPath: row.audio_path,
     createdAt: row.created_at,
@@ -190,6 +192,11 @@ export interface FinalizeMeetingInput {
   status?: MeetingStatus;
 }
 
+export interface StaleRecoveryResult {
+  recoveredCount: number;
+  notesPendingIds: string[];
+}
+
 export interface MeetingRepository {
   createMeeting(input: CreateMeetingInput): Meeting;
   getMeeting(id: string): MeetingDetail | null;
@@ -198,8 +205,9 @@ export interface MeetingRepository {
   insertSegment(input: InsertSegmentInput): MeetingSegment;
   setStatus(meetingId: string, status: MeetingStatus): boolean;
   finalizeMeeting(meetingId: string, input: FinalizeMeetingInput): boolean;
-  recoverStaleMeetings(): number;
+  recoverStaleMeetings(): StaleRecoveryResult;
   setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null;
+  recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null;
   indexMeeting(meetingId: string): void;
   searchMeetings(rawQuery: string): SearchHit[];
   createShareToken(meetingId: string): string | null;
@@ -267,7 +275,11 @@ export function createMeetingRepository(
   `);
 
   const stmtUpdateNotesFields = db.prepare(`
-    UPDATE meetings SET title = ?, summary = ?, status = ? WHERE id = ?
+    UPDATE meetings SET title = ?, summary = ?, status = ?, last_notes_error = NULL WHERE id = ?
+  `);
+
+  const stmtRecordNotesFailure = db.prepare(`
+    UPDATE meetings SET status = ?, last_notes_error = ? WHERE id = ?
   `);
 
   const stmtDeleteDecisions = db.prepare(`
@@ -340,11 +352,11 @@ export function createMeetingRepository(
   `);
 
   const stmtFindStaleMeetings = db.prepare(`
-    SELECT id, started_at FROM meetings WHERE status IN ('recording', 'finalizing')
+    SELECT id, status, started_at, ended_at, summary FROM meetings WHERE status IN ('recording', 'finalizing')
   `);
 
-  const stmtGetMaxSegmentEndMs = db.prepare(`
-    SELECT MAX(end_ms) AS max_end_ms FROM segments WHERE meeting_id = ?
+  const stmtGetSegmentSummary = db.prepare(`
+    SELECT COUNT(*) AS seg_count, MAX(end_ms) AS max_end_ms FROM segments WHERE meeting_id = ?
   `);
 
   function loadMeetingDetail(row: RawMeetingRow): MeetingDetail {
@@ -495,24 +507,60 @@ export function createMeetingRepository(
       return info.changes > 0;
     },
 
-    recoverStaleMeetings(): number {
-      const tx = db.transaction((): number => {
-        const stale = stmtFindStaleMeetings.all() as Array<{ id: string; started_at: string }>;
+    recoverStaleMeetings(): StaleRecoveryResult {
+      const tx = db.transaction((): StaleRecoveryResult => {
+        const stale = stmtFindStaleMeetings.all() as Array<{
+          id: string;
+          status: string;
+          started_at: string;
+          ended_at: string | null;
+          summary: string | null;
+        }>;
+        const notesPendingIds: string[] = [];
+
         for (const row of stale) {
-          const seg = stmtGetMaxSegmentEndMs.get(row.id) as { max_end_ms: number | null };
+          const seg = stmtGetSegmentSummary.get(row.id) as {
+            seg_count: number;
+            max_end_ms: number | null;
+          };
           const startedMs = Date.parse(row.started_at);
-          if (seg.max_end_ms !== null && Number.isFinite(startedMs)) {
-            const endedAt = new Date(startedMs + seg.max_end_ms).toISOString();
-            stmtFinalizeMeeting.run(endedAt, seg.max_end_ms, "done", row.id);
+
+          let endedAt: string;
+          let durationMs: number;
+          if (seg.seg_count > 0 && seg.max_end_ms !== null && Number.isFinite(startedMs)) {
+            endedAt = new Date(startedMs + seg.max_end_ms).toISOString();
+            durationMs = seg.max_end_ms;
           } else {
-            const now = new Date().toISOString();
-            const durationMs = Number.isFinite(startedMs)
-              ? Math.max(0, Date.parse(now) - startedMs)
+            endedAt = new Date().toISOString();
+            durationMs = Number.isFinite(startedMs)
+              ? Math.max(0, Date.parse(endedAt) - startedMs)
               : 0;
-            stmtFinalizeMeeting.run(now, durationMs, "done", row.id);
+          }
+
+          if (row.status === "recording") {
+            if (seg.seg_count > 0) {
+              stmtFinalizeMeeting.run(endedAt, durationMs, "finalizing", row.id);
+              indexMeetingInternal(row.id);
+              notesPendingIds.push(row.id);
+            } else {
+              stmtFinalizeMeeting.run(endedAt, durationMs, "done", row.id);
+            }
+          } else {
+            // Stale "finalizing": if it has segments and no summary, mark notes_failed for retry.
+            const nextStatus: MeetingStatus =
+              seg.seg_count > 0 && row.summary === null ? "notes_failed" : "done";
+            if (row.ended_at === null) {
+              stmtFinalizeMeeting.run(endedAt, durationMs, nextStatus, row.id);
+            } else {
+              stmtSetStatus.run(nextStatus, row.id);
+            }
+            if (nextStatus === "notes_failed") {
+              indexMeetingInternal(row.id);
+            }
           }
         }
-        return stale.length;
+
+        return { recoveredCount: stale.length, notesPendingIds };
       });
       return tx();
     },
@@ -541,6 +589,27 @@ export function createMeetingRepository(
             item.due ?? null,
           );
         }
+
+        indexMeetingInternal(meetingId);
+
+        const updated = stmtGetMeetingById.get(meetingId) as RawMeetingRow;
+        return loadMeetingDetail(updated);
+      });
+
+      return tx();
+    },
+
+    recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null {
+      const tx = db.transaction((): MeetingDetail | null => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return null;
+        }
+
+        // Preserve existing notes when regeneration fails on an already-summarized meeting.
+        const nextStatus: MeetingStatus = existing.summary !== null ? "done" : "notes_failed";
+        stmtRecordNotesFailure.run(nextStatus, errorClass, meetingId);
+        indexMeetingInternal(meetingId);
 
         const updated = stmtGetMeetingById.get(meetingId) as RawMeetingRow;
         return loadMeetingDetail(updated);

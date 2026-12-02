@@ -8,6 +8,7 @@ import { buildApp } from "../app.js";
 import { openDatabase } from "../db/connection.js";
 import { createMeetingRepository } from "../db/repository.js";
 import { parseEnv, type ServerEnv } from "../env.js";
+import { MockLlmProvider } from "../providers/mock-llm.js";
 import { MockSttProvider } from "../providers/mock-stt.js";
 import type { SttProvider, SttSession } from "../providers/stt.js";
 import { SpeakerNormalizer } from "../ws/stream.js";
@@ -145,23 +146,66 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       text: "Saved before crash",
     });
 
+    const staleFinalizingWithSegments = repo.createMeeting({ source: "mic", language: "en" });
+    repo.insertSegment({
+      meetingId: staleFinalizingWithSegments.id,
+      idx: 0,
+      speaker: "Speaker 1",
+      startMs: 0,
+      endMs: 2500,
+      text: "Interrupted mid-notes generation",
+    });
+    repo.setStatus(staleFinalizingWithSegments.id, "finalizing");
+
     const finalizingEmpty = repo.createMeeting({ source: "tab", language: "en" });
     repo.setStatus(finalizingEmpty.id, "finalizing");
     db.close();
 
-    const app = await buildApp(env);
+    const mockLlm = new MockLlmProvider();
+    let llmJsonCalls = 0;
+    const app = await buildApp(env, {
+      createLlmProvider: () => ({
+        name: "mock-spy",
+        async generateJson(params) {
+          llmJsonCalls += 1;
+          return mockLlm.generateJson(params);
+        },
+        generateText(params) {
+          return mockLlm.generateText(params);
+        },
+      }),
+    });
     try {
-      const resA = await app.inject({ method: "GET", url: `/api/meetings/${withSegments.id}` });
-      const detailA = resA.json();
+      // Stale "recording" with segments is finalized and queued for startup notes generation -> "done".
+      let detailA = (
+        await app.inject({ method: "GET", url: `/api/meetings/${withSegments.id}` })
+      ).json();
+      for (let i = 0; i < 40 && detailA.status === "finalizing"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        detailA = (
+          await app.inject({ method: "GET", url: `/api/meetings/${withSegments.id}` })
+        ).json();
+      }
       expect(detailA.status).toBe("done");
+      expect(detailA.summary).toBeTruthy();
       expect(detailA.durationMs).toBe(4200);
       expect(detailA.endedAt).toBe(new Date(Date.parse(detailA.startedAt) + 4200).toISOString());
 
+      // Stale "finalizing" with segments and no summary transitions to "notes_failed" without calling LLM.
+      const detailStaleFinalizing = (
+        await app.inject({ method: "GET", url: `/api/meetings/${staleFinalizingWithSegments.id}` })
+      ).json();
+      expect(detailStaleFinalizing.status).toBe("notes_failed");
+      expect(detailStaleFinalizing.summary).toBeNull();
+
+      // Stale "finalizing" with 0 segments transitions directly to "done".
       const resB = await app.inject({ method: "GET", url: `/api/meetings/${finalizingEmpty.id}` });
       const detailB = resB.json();
       expect(detailB.status).toBe("done");
       expect(detailB.endedAt).toBeTruthy();
       expect(detailB.durationMs).toBeGreaterThanOrEqual(0);
+
+      expect(llmJsonCalls).toBe(1);
     } finally {
       await app.close();
     }
@@ -331,9 +375,14 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       expect(firstPartialIdx).toBeLessThan(firstFinalIdx);
 
       const repo = createMeetingRepository(db, { audioDir });
-      const detail = repo.getMeeting(id);
+      let detail = repo.getMeeting(id);
+      for (let i = 0; i < 40 && detail?.status !== "done"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        detail = repo.getMeeting(id);
+      }
       expect(detail).not.toBeNull();
       expect(detail?.status).toBe("done");
+      expect(detail?.summary).toBeTruthy();
       expect(detail?.endedAt).toBeTruthy();
       expect(detail?.durationMs).toBeGreaterThanOrEqual(0);
       expect(detail?.segments).toHaveLength(5);
@@ -507,6 +556,72 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       const repo = createMeetingRepository(db, { audioDir });
       const detail = repo.getMeeting(id);
       expect(detail?.segments[0]?.speaker).toBe("Speaker 1");
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it("skips LLM calls and finishes as done when a stream stops with zero segments", async () => {
+    const { dbPath, audioDir, env } = createTempHarness();
+    const db = openDatabase(dbPath);
+    let llmCalls = 0;
+
+    class SilentSession extends EventEmitter implements SttSession {
+      sendAudio(_chunk: Buffer): void {
+        // Deliberately emit no transcript segments.
+      }
+      async close(): Promise<void> {
+        this.emit("close");
+      }
+    }
+
+    const app = await buildApp(env, {
+      db,
+      createSttProvider: () => ({
+        name: "silent-stt",
+        supportsDiarization: false,
+        async createSession() {
+          return new SilentSession() as unknown as SttSession;
+        },
+      }),
+      createLlmProvider: () => ({
+        name: "spy-llm",
+        async generateJson() {
+          llmCalls += 1;
+          throw new Error("Should not be called for zero-segment meetings");
+        },
+        async generateText() {
+          llmCalls += 1;
+          return "";
+        },
+      }),
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const wsBase = address.replace("http://", "ws://");
+
+      const createRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic" },
+      });
+      const { id } = createRes.json() as { id: string };
+
+      const client = await openWsClient(`${wsBase}/ws/meetings/${id}/stream`);
+      client.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "live");
+
+      client.ws.send(JSON.stringify({ type: "stop" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "done");
+      await client.waitForClose();
+
+      const repo = createMeetingRepository(db, { audioDir });
+      const detail = repo.getMeeting(id);
+      expect(detail?.status).toBe("done");
+      expect(detail?.segments).toHaveLength(0);
+      expect(llmCalls).toBe(0);
     } finally {
       await app.close();
       db.close();
