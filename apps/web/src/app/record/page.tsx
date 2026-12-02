@@ -1,7 +1,11 @@
 "use client";
 
 import {
+  computeLagMs,
   CreateMeetingResponseSchema,
+  type LatencyStats,
+  type MeetingSource,
+  RollingLatencyTracker,
   ServerWsMessageSchema,
   type WsConnectionState,
 } from "@vinxa/shared";
@@ -9,14 +13,18 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
+  type CaptureController,
   isBrowserCaptureSupported,
-  type MicCaptureController,
-  startMicCapture,
+  isDisplayMediaSupported,
+  startAudioCapture,
 } from "../../lib/audio";
 import {
-  describeMicrophoneError,
+  describeCaptureError,
+  formatActiveSourceLabel,
   formatTimestampMmSs,
   getApiBaseUrl,
+  getConsentCopy,
+  getLatencyBadgeTone,
   getMeetingWsUrl,
 } from "../../lib/format";
 
@@ -40,24 +48,48 @@ export default function RecordPage() {
     () => isBrowserCaptureSupported(),
     () => null,
   );
+  const displayMediaSupported = useSyncExternalStore(
+    emptySubscribe,
+    () => isDisplayMediaSupported(),
+    () => null,
+  );
+
+  const [source, setSource] = useState<MeetingSource>("mic");
   const [language, setLanguage] = useState("en");
   const [phase, setPhase] = useState<Phase>("setup");
   const [connectionState, setConnectionState] = useState<WsConnectionState>("connecting");
+  const [providerName, setProviderName] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [showTryAgain, setShowTryAgain] = useState(false);
+  const [sourceNotice, setSourceNotice] = useState<string | null>(null);
+  const [activeSources, setActiveSources] = useState<{ mic: boolean; tab: boolean }>({
+    mic: true,
+    tab: false,
+  });
   const [meetingId, setMeetingId] = useState<string | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [finals, setFinals] = useState<TranscriptLine[]>([]);
   const [partial, setPartial] = useState<TranscriptLine | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
+  const [latencyStats, setLatencyStats] = useState<LatencyStats>({
+    count: 0,
+    p50Ms: null,
+    p95Ms: null,
+    maxMs: null,
+    lastMs: null,
+  });
 
   const isStartingRef = useRef(false);
   const isStoppingRef = useRef(false);
   const hasStartedRef = useRef(false);
   const reachedLiveRef = useRef(false);
   const finalsCountRef = useRef(0);
+  const firstAudioSentAtRef = useRef<number | null>(null);
+  const providerNameRef = useRef<string | null>(null);
+  const latencyTrackerRef = useRef(new RollingLatencyTracker(50));
   const meetingIdRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const captureRef = useRef<MicCaptureController | null>(null);
+  const captureRef = useRef<CaptureController | null>(null);
   const originalTitleRef = useRef<string>("Vinxa Live");
   const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
   const atBottomRef = useRef(true);
@@ -116,7 +148,7 @@ export default function RecordPage() {
     }
   }, []);
 
-  // Close socket on pagehide / beforeunload / unmount so server finalizes cleanly.
+  // Release every track, AudioContext, and socket on pagehide / beforeunload / unmount.
   useEffect(() => {
     const handlePageExit = () => {
       const ws = wsRef.current;
@@ -190,8 +222,8 @@ export default function RecordPage() {
     }
   }, [finishAndNavigate, stopResources]);
 
-  const handleTrackOrSocketDrop = useCallback(
-    async (message: string) => {
+  const handleTerminalFailureOrDrop = useCallback(
+    async (message: string, allowRetrySetup = false) => {
       if (isStoppingRef.current) {
         return;
       }
@@ -204,7 +236,7 @@ export default function RecordPage() {
       }
 
       const id = meetingIdRef.current;
-      if (id && !reachedLiveRef.current && finalsCountRef.current === 0) {
+      if (id && finalsCountRef.current === 0 && (!reachedLiveRef.current || allowRetrySetup)) {
         await deleteEmptyMeeting(id);
         meetingIdRef.current = null;
         setMeetingId(null);
@@ -213,13 +245,34 @@ export default function RecordPage() {
         isStoppingRef.current = false;
         setPhase("setup");
         setErrorMessage(message);
+        setShowTryAgain(true);
+        return;
+      }
+
+      if (id && finalsCountRef.current >= 1) {
+        setPhase("ended_with_error");
+        setErrorMessage(message);
+        finishAndNavigate(id);
+        return;
+      }
+
+      if (id && finalsCountRef.current === 0) {
+        await deleteEmptyMeeting(id);
+        meetingIdRef.current = null;
+        setMeetingId(null);
+        hasStartedRef.current = false;
+        isStartingRef.current = false;
+        isStoppingRef.current = false;
+        setPhase("setup");
+        setErrorMessage(message);
+        setShowTryAgain(true);
         return;
       }
 
       setPhase("ended_with_error");
       setErrorMessage(message);
     },
-    [deleteEmptyMeeting, stopResources],
+    [deleteEmptyMeeting, finishAndNavigate, stopResources],
   );
 
   // Recording starts ONLY from this explicit consent click handler (never useEffect).
@@ -228,12 +281,24 @@ export default function RecordPage() {
       return;
     }
     isStartingRef.current = true;
+    isStoppingRef.current = false;
     setErrorMessage(null);
+    setShowTryAgain(false);
+    setSourceNotice(null);
     setPhase("starting");
     setConnectionState("connecting");
+    setProviderName(null);
+    providerNameRef.current = null;
+    firstAudioSentAtRef.current = null;
+    latencyTrackerRef.current = new RollingLatencyTracker(50);
+    setLatencyStats(latencyTrackerRef.current.snapshot());
     setElapsedMs(0);
     setFinals([]);
     setPartial(null);
+    setActiveSources({
+      mic: source === "mic" || source === "both",
+      tab: source === "tab" || source === "both",
+    });
     reachedLiveRef.current = false;
     finalsCountRef.current = 0;
 
@@ -245,7 +310,7 @@ export default function RecordPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           consent: true,
-          source: "mic",
+          source,
           language,
         }),
       });
@@ -263,19 +328,25 @@ export default function RecordPage() {
       meetingIdRef.current = createdId;
       setMeetingId(createdId);
 
-      // Consent has been recorded on the server; now capture the microphone.
-      const capture = await startMicCapture({
+      // Consent is recorded; now request mic and/or tab audio and resume AudioContext.
+      const capture = await startAudioCapture({
+        source,
         consented: true,
         onChunk: (pcm16Chunk) => {
           const activeWs = wsRef.current;
           if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+            if (firstAudioSentAtRef.current === null) {
+              firstAudioSentAtRef.current = performance.now();
+            }
             activeWs.send(pcm16Chunk);
           }
         },
-        onTrackEnded: () => {
-          void handleTrackOrSocketDrop(
-            "Microphone disconnected. Any saved transcript segments have been kept.",
-          );
+        onSourceStatusChange: (status) => {
+          setActiveSources({ mic: status.micActive, tab: status.tabActive });
+          setSourceNotice(status.notice);
+        },
+        onAllSourcesEnded: (reason) => {
+          void handleStopWithNotice(reason);
         },
       });
       captureRef.current = capture;
@@ -308,24 +379,34 @@ export default function RecordPage() {
         const msg = msgParsed.data;
         if (msg.type === "ready") {
           reachedLiveRef.current = true;
+          const provider = msg.provider ?? null;
+          providerNameRef.current = provider;
+          setProviderName(provider);
           return;
         }
         if (msg.type === "status") {
           setConnectionState(msg.state);
           if (msg.state === "live") {
             reachedLiveRef.current = true;
+          } else if (msg.state === "reconnecting") {
+            setPartial(null);
           } else if (msg.state === "done") {
             stopResolverRef.current?.();
           } else if (msg.state === "error") {
-            if (!reachedLiveRef.current && finalsCountRef.current === 0) {
-              void handleTrackOrSocketDrop(
-                msg.message ?? "Speech-to-text failed before streaming started.",
-              );
-            } else {
-              setErrorMessage(msg.message ?? "Transcription error occurred.");
-            }
+            void handleTerminalFailureOrDrop(
+              msg.message ?? "Speech-to-text connection failed.",
+              !reachedLiveRef.current,
+            );
           }
           return;
+        }
+        if (msg.type === "partial" || msg.type === "final") {
+          if (providerNameRef.current !== "mock" && firstAudioSentAtRef.current !== null) {
+            const elapsedSinceFirstAudio = performance.now() - firstAudioSentAtRef.current;
+            const lagMs = computeLagMs(elapsedSinceFirstAudio, msg.endMs);
+            latencyTrackerRef.current.push(lagMs);
+            setLatencyStats(latencyTrackerRef.current.snapshot());
+          }
         }
         if (msg.type === "partial") {
           setPartial({
@@ -355,8 +436,9 @@ export default function RecordPage() {
 
       ws.onerror = () => {
         if (!isStoppingRef.current) {
-          void handleTrackOrSocketDrop(
+          void handleTerminalFailureOrDrop(
             "WebSocket connection error. Any saved transcript segments have been kept.",
+            !reachedLiveRef.current,
           );
         }
       };
@@ -367,8 +449,9 @@ export default function RecordPage() {
           return;
         }
         if (!isStoppingRef.current) {
-          void handleTrackOrSocketDrop(
+          void handleTerminalFailureOrDrop(
             "Connection closed unexpectedly. Any saved transcript segments have been kept.",
+            !reachedLiveRef.current,
           );
         }
       };
@@ -382,8 +465,15 @@ export default function RecordPage() {
       hasStartedRef.current = false;
       isStartingRef.current = false;
       setPhase("setup");
-      setErrorMessage(describeMicrophoneError(err));
+      const described = describeCaptureError(err, source);
+      setErrorMessage(described.message);
+      setShowTryAgain(described.canRetry);
     }
+  };
+
+  const handleStopWithNotice = async (reason: string) => {
+    setSourceNotice(reason);
+    await handleStop();
   };
 
   const handleTranscriptScroll = () => {
@@ -427,6 +517,21 @@ export default function RecordPage() {
     );
   }
 
+  const activeSourceLabel = formatActiveSourceLabel(
+    source,
+    phase === "recording" || phase === "stopping" ? activeSources : undefined,
+  );
+  const isMockProvider = providerName === "mock" || providerName === null;
+  const latencyTone = latencyStats.p95Ms !== null ? getLatencyBadgeTone(latencyStats.p95Ms) : null;
+  const latencyBadgeClass =
+    latencyTone === "green"
+      ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+      : latencyTone === "amber"
+        ? "bg-amber-50 text-amber-800 border-amber-200"
+        : latencyTone === "red"
+          ? "bg-red-50 text-red-800 border-red-200"
+          : "bg-slate-100 text-slate-700 border-slate-200";
+
   return (
     <main className="mx-auto flex min-h-screen max-w-3xl flex-col px-6 py-8">
       <div className="flex items-center justify-between">
@@ -441,6 +546,7 @@ export default function RecordPage() {
           >
             <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" />
             <span>Recording</span>
+            <span className="text-xs text-red-700">&middot; {activeSourceLabel}</span>
             <span className="font-mono text-xs text-red-700">{formatTimestampMmSs(elapsedMs)}</span>
           </div>
         )}
@@ -456,36 +562,93 @@ export default function RecordPage() {
           {errorMessage && (
             <div
               role="alert"
-              className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-800"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-800"
             >
-              {errorMessage}
+              <span>{errorMessage}</span>
+              {showTryAgain && (
+                <button
+                  type="button"
+                  onClick={() => void handleConsentAndStart()}
+                  className="rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800"
+                >
+                  Try again
+                </button>
+              )}
             </div>
           )}
 
           <fieldset className="mt-6">
             <legend className="text-sm font-semibold text-slate-900">Audio source</legend>
             <div className="mt-2 grid gap-3 sm:grid-cols-3">
-              <label className="flex cursor-pointer items-center gap-2 rounded-lg border-2 border-slate-900 bg-slate-50 px-3.5 py-3 text-sm font-medium text-slate-900">
-                <input type="radio" name="source" value="mic" defaultChecked readOnly />
+              <label
+                className={`flex cursor-pointer items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
+                  source === "mic"
+                    ? "border-slate-900 bg-slate-50 text-slate-900"
+                    : "border-slate-200 bg-white text-slate-700"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="source"
+                  value="mic"
+                  checked={source === "mic"}
+                  onChange={() => setSource("mic")}
+                />
                 <span>Microphone</span>
               </label>
 
-              <label className="flex cursor-not-allowed items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-100 px-3.5 py-3 text-sm text-slate-500">
-                <span className="flex items-center gap-2">
-                  <input type="radio" name="source" value="tab" disabled />
-                  <span>Browser tab</span>
-                </span>
-                <span className="text-xs">coming soon</span>
+              <label
+                className={`flex items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
+                  displayMediaSupported === false
+                    ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400"
+                    : source === "tab"
+                      ? "cursor-pointer border-slate-900 bg-slate-50 text-slate-900"
+                      : "cursor-pointer border-slate-200 bg-white text-slate-700"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="source"
+                  value="tab"
+                  disabled={displayMediaSupported === false}
+                  checked={source === "tab"}
+                  onChange={() => setSource("tab")}
+                />
+                <span>Browser tab</span>
               </label>
 
-              <label className="flex cursor-not-allowed items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-100 px-3.5 py-3 text-sm text-slate-500">
-                <span className="flex items-center gap-2">
-                  <input type="radio" name="source" value="both" disabled />
-                  <span>Both</span>
-                </span>
-                <span className="text-xs">coming soon</span>
+              <label
+                className={`flex items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
+                  displayMediaSupported === false
+                    ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400"
+                    : source === "both"
+                      ? "cursor-pointer border-slate-900 bg-slate-50 text-slate-900"
+                      : "cursor-pointer border-slate-200 bg-white text-slate-700"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="source"
+                  value="both"
+                  disabled={displayMediaSupported === false}
+                  checked={source === "both"}
+                  onChange={() => setSource("both")}
+                />
+                <span>Both (Mic + Tab)</span>
               </label>
             </div>
+            {source === "both" && (
+              <p className="mt-2 text-xs text-slate-600">
+                Tip: Use headphones in Both mode to prevent tab audio from echoing into your
+                microphone.
+              </p>
+            )}
+            {(source === "tab" || source === "both") && (
+              <p className="mt-1 text-xs text-slate-600">
+                In the browser picker, select a <strong>Browser Tab</strong> and make sure{" "}
+                <strong>Share tab audio</strong> is checked.
+              </p>
+            )}
           </fieldset>
 
           <div className="mt-5">
@@ -507,10 +670,7 @@ export default function RecordPage() {
 
           <div className="mt-6 rounded-lg border border-slate-200 bg-slate-50 p-4">
             <h2 className="text-sm font-semibold text-slate-900">Recording consent</h2>
-            <p className="mt-1 text-sm text-slate-700">
-              Audio will be captured from your microphone and transcribed live. Everyone in the
-              conversation must know and agree before recording starts.
-            </p>
+            <p className="mt-1 text-sm text-slate-700">{getConsentCopy(source)}</p>
             <button
               type="button"
               disabled={browserSupported !== true}
@@ -531,11 +691,29 @@ export default function RecordPage() {
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-600">
               <span className="rounded-md bg-slate-100 px-2.5 py-1 text-slate-800">
-                Source: Microphone
+                Source: {activeSourceLabel}
               </span>
               <span className="rounded-md bg-slate-100 px-2.5 py-1 text-slate-800">
                 Status: {connectionState}
               </span>
+              {isMockProvider ? (
+                <span className="rounded-md border border-slate-200 bg-slate-100 px-2.5 py-1 text-slate-700">
+                  Latency: n/a (mock)
+                </span>
+              ) : (
+                <span
+                  className={`rounded-md border px-2.5 py-1 ${latencyBadgeClass}`}
+                  title={
+                    latencyStats.p95Ms !== null
+                      ? `p95 lag: ${Math.round(latencyStats.p95Ms)} ms (target < 2000 ms)`
+                      : "Waiting for first transcript timing sample"
+                  }
+                >
+                  {latencyStats.p50Ms !== null
+                    ? `Latency: ${Math.round(latencyStats.p50Ms)} ms`
+                    : "Latency: measuring..."}
+                </span>
+              )}
             </div>
 
             {phase !== "ended_with_error" ? (
@@ -558,6 +736,25 @@ export default function RecordPage() {
               )
             )}
           </div>
+
+          {connectionState === "reconnecting" && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-sm font-medium text-amber-950"
+            >
+              Reconnecting... Buffering audio locally while restoring transcription.
+            </div>
+          )}
+
+          {sourceNotice && (
+            <div
+              role="status"
+              className="mt-4 rounded-lg border border-blue-200 bg-blue-50 p-3.5 text-sm text-blue-950"
+            >
+              {sourceNotice}
+            </div>
+          )}
 
           {errorMessage && (
             <div

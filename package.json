@@ -19,6 +19,7 @@
     "test": "vitest run",
     "build": "npm run build -w packages/shared && npm run build -w apps/server && npm run build -w apps/web",
     "sim": "tsx scripts/simulate-stream.ts",
+    "measure-latency": "tsx scripts/measure-latency.ts",
     "seed": "node -e \"console.log('not implemented yet')\""
   },
   "devDependencies": {

@@ -1,4 +1,4 @@
-# Manual Test Checklist (Phase 2)
+# Manual Test Checklist (Phase 2 & Phase 3a)
 
 Run the app locally with mock providers:
 
@@ -8,26 +8,46 @@ npm run dev
 
 Verify each item in **desktop Chrome** and **desktop Edge**:
 
+## Phase 2 & Core Capture
+
 1. **Consent blocks capture:**
    - Open `http://localhost:3000`, click **Start recording**.
-   - Verify the browser does **not** prompt for microphone access before you click **"I understand and everyone present has agreed"**.
-   - Verify **Browser tab** and **Both** are disabled (`coming soon`).
-2. **Microphone permission denied cleanup:**
-   - Deny microphone permission when the browser prompts after clicking consent.
-   - Verify a clear, friendly error banner is shown on `/record`.
-   - Navigate back to `/` and confirm no empty `"recording"` meeting was left in Recent meetings.
-3. **Live transcript appearance:**
+   - Confirm the browser does **not** prompt for microphone or screen/tab access before clicking **"I understand and everyone present has agreed"**.
+   - Select **Microphone**, **Browser tab**, and **Both** in turn and confirm the consent statement updates per source (mentioning shared browser tab audio and other participants' voices for Tab/Both).
+2. **Microphone only (`mic`):**
    - Allow microphone access and click **"I understand and everyone present has agreed"**.
-   - Confirm partial (lighter italic) text updates word-by-word and transitions to committed lines with `Speaker 1` / `Speaker 2` / `Speaker 3` and `mm:ss` timestamps.
-   - Scroll up in the transcript box and confirm **"Jump to live"** appears and snaps back to the bottom when clicked.
-4. **Recording indicator & browser tab title:**
-   - Confirm the pulsing red dot, `"Recording"`, and incrementing elapsed `mm:ss` timer remain visible throughout recording.
-   - Confirm the browser tab title switches to `● Recording` while active.
-5. **Stop flow & detail view:**
-   - Click **Stop recording**.
-   - Confirm the browser tab title restores, the page navigates to `/meetings/[id]`, status shows `done`, `"Notes will appear here"` placeholders are visible, and the full timestamped transcript with speaker labels is displayed.
-6. **Refresh / tab close mid-recording recovery:**
-   - Start a recording, wait for at least 1 final transcript line to appear, then refresh the tab (`F5`).
-   - Return to `/` and open that meeting — confirm its status is `done` (not stuck in `recording`) and the saved segments remain.
-7. **Unsupported browser check:**
-   - In an environment without `navigator.mediaDevices.getUserMedia` or `AudioWorkletNode`, confirm `/record` shows the unsupported-browser message instead of the Start flow.
+   - Confirm the recording indicator displays `Recording · Microphone` with pulsing red dot, elapsed `mm:ss` timer, `Latency: n/a (mock)`, and `● Recording` browser tab title.
+   - Deny microphone permission in a separate check and confirm a friendly error with **Try again** appears and no empty meeting remains on `/`.
+3. **Live transcript & Stop flow:**
+   - Confirm partial (lighter italic) text updates and commits to `Speaker N` lines with `mm:ss` timestamps.
+   - Scroll up and confirm **Jump to live** appears and snaps back to bottom.
+   - Click **Stop recording** and confirm navigation to `/meetings/[id]` with status `done` and saved transcript.
+4. **Refresh / tab close mid-recording recovery:**
+   - Refresh (`F5`) mid-recording after at least 1 final line; confirm `/` lists the meeting as `done` with saved segments intact.
+5. **Unsupported browser check:**
+   - When `getUserMedia` or `AudioWorkletNode` is missing, confirm `/record` shows the unsupported-browser message.
+
+## Phase 3a: Tab Audio, Mixing, and Reconnect
+
+6. **Browser tab only (`tab`):**
+   - Open a second browser tab playing speech/audio (e.g. a video or meeting tab).
+   - On `/record`, select **Browser tab** and click **"I understand and everyone present has agreed"**.
+   - Verify the Vinxa tab itself is excluded from the picker (`selfBrowserSurface: "exclude"`), select the target **Browser Tab** with **Share tab audio** checked, and click **Share**.
+   - Confirm the indicator shows `Recording · Tab`, tab audio remains audible locally, and live transcript appears.
+7. **Tab without "Share tab audio" checkbox (or cancelled picker):**
+   - Select **Browser tab**, confirm consent, and either click **Cancel** in the browser picker or uncheck **Share tab audio** before sharing.
+   - Confirm a clear error message with a **Try again** button appears, all tracks are stopped, and no empty meeting is left on `/`.
+   - Note if `InvalidStateError` (transient activation expired) occurs after slow API creation: clicking **Try again** opens the picker cleanly on a fresh gesture.
+8. **Both (`Mic + Tab`) — use headphones to avoid echo:**
+   - Put on **headphones** so tab playback does not feed back into your microphone.
+   - Select **Both (Mic + Tab)**, confirm consent, grant microphone access, and share a browser tab with audio.
+   - Confirm the indicator shows `Recording · Mic + Tab`.
+9. **Stop sharing mid-recording:**
+   - In **Browser tab** mode, click Chrome/Edge's **Stop sharing** banner button mid-recording.
+   - Confirm capture stops gracefully, the meeting finalizes to `done`, and saved segments are kept.
+10. **Unplug microphone in Both mode:**
+    - In **Both (Mic + Tab)** mode, disconnect/mute-end the microphone hardware track while tab sharing stays active.
+    - Confirm a visible notice states `"Microphone disconnected — continuing with tab audio."`, the indicator updates to `Tab`, and recording continues without stopping.
+11. **Drop network briefly (reconnect recovery):**
+    - With a live streaming provider (or simulated drop), temporarily disconnect the network / drop the upstream STT connection mid-recording.
+    - Confirm the `"Reconnecting..."` banner appears, audio buffers locally, and once connectivity returns within 5 attempts the banner clears back to `Status: live` with monotonic timestamps.

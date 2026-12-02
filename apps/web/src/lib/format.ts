@@ -1,3 +1,5 @@
+import type { MeetingSource } from "@vinxa/shared";
+
 const DEFAULT_API_BASE_URL = "http://localhost:4000";
 
 export function getApiBaseUrl(): string {
@@ -27,19 +29,106 @@ export function formatTimestampMmSs(ms: number): string {
 }
 
 /**
- * Maps browser MediaDevices errors into plain-language user messages.
+ * Returns source-specific plain-language consent text required before capture.
  */
-export function describeMicrophoneError(err: unknown): string {
-  if (err instanceof DOMException) {
-    if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-      return "Microphone permission was denied. Allow microphone access in your browser settings and try again.";
+export function getConsentCopy(source: MeetingSource): string {
+  switch (source) {
+    case "mic":
+      return "Audio will be captured from your microphone and transcribed live. Everyone in the conversation must know and agree before recording starts.";
+    case "tab":
+      return "Audio from the shared browser tab (including other participants' voices) will be recorded and transcribed live. Everyone in the call must know and agree before recording starts.";
+    case "both":
+      return "Audio from both your microphone and the shared browser tab (including other participants' voices) will be recorded and transcribed live. Everyone in the call must know and agree before recording starts.";
+  }
+}
+
+/**
+ * Returns a human-friendly label for the active audio source(s).
+ */
+export function formatActiveSourceLabel(
+  source: MeetingSource,
+  active?: { mic: boolean; tab: boolean },
+): string {
+  if (active) {
+    if (active.mic && active.tab) {
+      return "Mic + Tab";
     }
-    if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
-      return "No microphone was found. Connect a microphone and try again.";
+    if (active.tab) {
+      return "Tab";
     }
-    if (err.name === "NotReadableError" || err.name === "TrackStartError") {
-      return "Your microphone is busy in another app. Close the other app and try again.";
+    if (active.mic) {
+      return "Microphone";
     }
   }
-  return err instanceof Error ? err.message : "Could not start microphone capture.";
+  switch (source) {
+    case "mic":
+      return "Microphone";
+    case "tab":
+      return "Tab";
+    case "both":
+      return "Mic + Tab";
+  }
+}
+
+export type LatencyTone = "green" | "amber" | "red";
+
+/**
+ * Maps p95 transcription lag (ms) to green (< 1200), amber (<= 2000), or red (> 2000).
+ */
+export function getLatencyBadgeTone(p95Ms: number): LatencyTone {
+  if (p95Ms < 1200) {
+    return "green";
+  }
+  if (p95Ms <= 2000) {
+    return "amber";
+  }
+  return "red";
+}
+
+/**
+ * Maps browser MediaDevices errors into plain-language user messages.
+ */
+export function describeCaptureError(
+  err: unknown,
+  source: MeetingSource,
+): { message: string; canRetry: boolean } {
+  if (err instanceof DOMException) {
+    if (err.name === "InvalidStateError") {
+      return {
+        message:
+          'The browser required a fresh click before opening the share picker. Click "Try again" to grant capture permission.',
+        canRetry: true,
+      };
+    }
+    if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+      if (source === "tab" || source === "both") {
+        return {
+          message:
+            'Capture permission was cancelled or denied. Click "Try again" and confirm microphone and tab sharing in the browser prompt.',
+          canRetry: true,
+        };
+      }
+      return {
+        message:
+          "Microphone permission was denied. Allow microphone access in your browser settings and try again.",
+        canRetry: true,
+      };
+    }
+    if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
+      return {
+        message: "No microphone was found. Connect a microphone and try again.",
+        canRetry: true,
+      };
+    }
+    if (err.name === "NotReadableError" || err.name === "TrackStartError") {
+      return {
+        message: "Your microphone is busy in another app. Close the other app and try again.",
+        canRetry: true,
+      };
+    }
+  }
+  return {
+    message: err instanceof Error ? err.message : "Could not start audio capture.",
+    canRetry: true,
+  };
 }

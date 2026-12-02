@@ -38,6 +38,7 @@ export type WsConnectionState = z.infer<typeof WsConnectionStateSchema>;
 
 export const WsReadyMessageSchema = z.object({
   type: z.literal("ready"),
+  provider: z.string().min(1).optional(),
 });
 
 export const WsTranscriptMessageSchema = z.object({

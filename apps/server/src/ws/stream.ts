@@ -8,6 +8,7 @@ import {
 import type { FastifyInstance } from "fastify";
 import type { MeetingRepository } from "../db/repository.js";
 import type { ServerEnv } from "../env.js";
+import { ResilientSttSession } from "../providers/resilient-stt.js";
 import type { SttProvider, SttSession } from "../providers/stt.js";
 import { sendApiError } from "../routes/meetings.js";
 
@@ -64,6 +65,8 @@ function sendWs(
 export interface StreamRouteOptions {
   env: ServerEnv;
   createSttProvider: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
+  sttBackoffMs?: readonly number[];
+  sttMaxBufferBytes?: number;
 }
 
 /**
@@ -75,6 +78,11 @@ export function registerMeetingStreamRoute(
   options: StreamRouteOptions,
 ): void {
   const activeStreams = new Set<string>();
+  const pendingFinalizations = new Set<Promise<void>>();
+
+  app.addHook("onClose", async () => {
+    await Promise.allSettled(Array.from(pendingFinalizations));
+  });
 
   app.get(
     "/ws/meetings/:id/stream",
@@ -186,10 +194,15 @@ export function registerMeetingStreamRoute(
           }
         })();
 
+        pendingFinalizations.add(finalizePromise);
+        void finalizePromise.finally(() => {
+          pendingFinalizations.delete(finalizePromise!);
+        });
+
         return finalizePromise;
       };
 
-      const attachSessionListeners = (sttSession: SttSession): void => {
+      const attachSessionListeners = (sttSession: ResilientSttSession): void => {
         sttSession.on("partial", (result: SttResult) => {
           if (finalizePromise) {
             return;
@@ -228,6 +241,22 @@ export function registerMeetingStreamRoute(
           }
         });
 
+        sttSession.on("reconnecting", ({ attempt }) => {
+          // Discard any in-flight partial from the dead session so the next turn gets a fresh ID.
+          currentTurnId = crypto.randomUUID();
+          app.log.warn({ meetingId, state: "reconnecting", attempt }, "STT reconnecting");
+          sendWs(socket, {
+            type: "status",
+            state: "reconnecting",
+            message: `Reconnecting to speech service (attempt ${attempt}/5)...`,
+          });
+        });
+
+        sttSession.on("reconnected", () => {
+          app.log.info({ meetingId, state: "live" }, "STT reconnected");
+          sendWs(socket, { type: "status", state: "live" });
+        });
+
         sttSession.on("error", (err: Error) => {
           app.log.error({ meetingId, error: err.message }, "STT session error");
           sendWs(socket, {
@@ -235,6 +264,10 @@ export function registerMeetingStreamRoute(
             state: "error",
             message: err.message || "Speech recognition error",
           });
+          if (socket.readyState === WS_READY_STATE_OPEN) {
+            socket.close(1011, "STT connection failed");
+          }
+          void finalize("error");
         });
 
         sttSession.on("close", () => {
@@ -325,19 +358,24 @@ export function registerMeetingStreamRoute(
 
           try {
             const sttProvider = options.createSttProvider(options.env);
-            const created = await sttProvider.createSession({ language: msg.language });
+            const resilient = new ResilientSttSession(sttProvider, {
+              language: msg.language,
+              ...(options.sttBackoffMs ? { backoffMs: options.sttBackoffMs } : {}),
+              ...(options.sttMaxBufferBytes ? { maxBufferBytes: options.sttMaxBufferBytes } : {}),
+            });
+            attachSessionListeners(resilient);
+            await resilient.start();
 
             if (finalizePromise || socket.readyState !== WS_READY_STATE_OPEN) {
-              await created.close();
+              await resilient.close();
               return;
             }
 
-            session = created;
+            session = resilient;
             started = true;
             starting = false;
-            attachSessionListeners(created);
 
-            sendWs(socket, { type: "ready" });
+            sendWs(socket, { type: "ready", provider: sttProvider.name });
             sendWs(socket, { type: "status", state: "live" });
             app.log.info({ meetingId, state: "live", provider: sttProvider.name }, "Stream live");
           } catch (err) {

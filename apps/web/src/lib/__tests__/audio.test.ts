@@ -9,8 +9,16 @@ import {
   downsampleAndConvertToPcm16,
   floatToPcm16Sample,
   Pcm16Resampler,
+  requestMicStream,
+  requestTabStream,
+  startAudioCapture,
 } from "../audio";
-import { formatTimestampMmSs } from "../format";
+import {
+  formatActiveSourceLabel,
+  formatTimestampMmSs,
+  getConsentCopy,
+  getLatencyBadgeTone,
+} from "../format";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKLET_PATH = path.resolve(__dirname, "../../../public/audio-processor.js");
@@ -139,9 +147,77 @@ describe("formatTimestampMmSs", () => {
   });
 });
 
-describe("consent guard", () => {
-  it("blocks audio capture unless consented === true", () => {
+describe("consent guard & capture copy", () => {
+  it("blocks mic, tab (getDisplayMedia), and mixed audio capture unless consented === true", async () => {
     expect(() => assertConsentGiven(false)).toThrow(/consent is required/i);
     expect(() => assertConsentGiven(true)).not.toThrow();
+
+    let getUserMediaCalled = false;
+    let getDisplayMediaCalled = false;
+    const originalNavigator = globalThis.navigator;
+
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => {
+            getUserMediaCalled = true;
+            throw new Error("Should not call getUserMedia");
+          },
+          getDisplayMedia: async () => {
+            getDisplayMediaCalled = true;
+            throw new Error("Should not call getDisplayMedia");
+          },
+        },
+      },
+    });
+
+    try {
+      await expect(requestMicStream(false)).rejects.toThrow(/consent is required/i);
+      await expect(requestTabStream(false)).rejects.toThrow(/consent is required/i);
+      await expect(
+        startAudioCapture({
+          source: "both",
+          consented: false,
+          onChunk: () => {},
+        }),
+      ).rejects.toThrow(/consent is required/i);
+      expect(getUserMediaCalled).toBe(false);
+      expect(getDisplayMediaCalled).toBe(false);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: originalNavigator,
+      });
+    }
+  });
+
+  it("renders source-specific consent copy mentioning shared browser tab audio when tab or both is selected", () => {
+    const micCopy = getConsentCopy("mic");
+    const tabCopy = getConsentCopy("tab");
+    const bothCopy = getConsentCopy("both");
+
+    expect(micCopy).toContain("microphone");
+    expect(micCopy).not.toContain("shared browser tab");
+
+    expect(tabCopy).toContain("shared browser tab");
+    expect(tabCopy).toContain("other participants' voices");
+
+    expect(bothCopy).toContain("microphone");
+    expect(bothCopy).toContain("shared browser tab");
+    expect(bothCopy).toContain("other participants' voices");
+  });
+
+  it("formats active source labels and p95 latency badge tones", () => {
+    expect(formatActiveSourceLabel("mic")).toBe("Microphone");
+    expect(formatActiveSourceLabel("tab")).toBe("Tab");
+    expect(formatActiveSourceLabel("both")).toBe("Mic + Tab");
+    expect(formatActiveSourceLabel("both", { mic: false, tab: true })).toBe("Tab");
+    expect(formatActiveSourceLabel("both", { mic: true, tab: false })).toBe("Microphone");
+
+    expect(getLatencyBadgeTone(1199)).toBe("green");
+    expect(getLatencyBadgeTone(1200)).toBe("amber");
+    expect(getLatencyBadgeTone(2000)).toBe("amber");
+    expect(getLatencyBadgeTone(2001)).toBe("red");
   });
 });

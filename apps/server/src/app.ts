@@ -16,6 +16,8 @@ export interface BuildAppOptions {
   db?: Database.Database;
   loggerStream?: Writable;
   createSttProvider?: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
+  sttBackoffMs?: readonly number[];
+  sttMaxBufferBytes?: number;
 }
 
 export interface BuiltApp {
@@ -92,12 +94,6 @@ export async function buildApp(
     return sendApiError(reply, 404, "not_found", "Route not found");
   });
 
-  if (ownsDb) {
-    app.addHook("onClose", async () => {
-      db.close();
-    });
-  }
-
   await app.register(cors, {
     origin: [env.WEB_ORIGIN],
     methods: ["GET", "HEAD", "POST", "PATCH", "DELETE", "OPTIONS"],
@@ -117,7 +113,16 @@ export async function buildApp(
   registerMeetingStreamRoute(app, repo, {
     env,
     createSttProvider: options.createSttProvider ?? createSttProvider,
+    ...(options.sttBackoffMs ? { sttBackoffMs: options.sttBackoffMs } : {}),
+    ...(options.sttMaxBufferBytes ? { sttMaxBufferBytes: options.sttMaxBufferBytes } : {}),
   });
+
+  // Register db.close() after stream routes so active WS finalizations complete before closing SQLite.
+  if (ownsDb) {
+    app.addHook("onClose", async () => {
+      db.close();
+    });
+  }
 
   return app;
 }

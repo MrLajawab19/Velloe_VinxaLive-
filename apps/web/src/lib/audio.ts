@@ -1,9 +1,11 @@
+import type { MeetingSource } from "@vinxa/shared";
+
 export const TARGET_SAMPLE_RATE = 16000;
 export const CHUNK_SAMPLES = 1600;
 export const CHUNK_BYTES = CHUNK_SAMPLES * 2; // 3,200 bytes = 100 ms of 16 kHz mono PCM16LE
 
 /**
- * Guard ensuring microphone/audio capture can never begin before explicit user consent.
+ * Guard ensuring microphone or tab audio capture can never begin before explicit user consent.
  */
 export function assertConsentGiven(consented: boolean): void {
   if (consented !== true) {
@@ -22,6 +24,53 @@ export function isBrowserCaptureSupported(): boolean {
   const hasAudioWorklet =
     typeof window.AudioContext === "function" && typeof window.AudioWorkletNode === "function";
   return hasGetUserMedia && hasAudioWorklet;
+}
+
+/**
+ * Checks whether the current browser supports getDisplayMedia for browser tab audio capture.
+ */
+export function isDisplayMediaSupported(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  return typeof navigator.mediaDevices?.getDisplayMedia === "function";
+}
+
+/**
+ * Builds getDisplayMedia options with Chrome/MDN hints for browser tab audio capture.
+ */
+export function buildTabDisplayMediaOptions(): DisplayMediaStreamOptions {
+  const supported =
+    typeof navigator !== "undefined" &&
+    typeof navigator.mediaDevices?.getSupportedConstraints === "function"
+      ? (navigator.mediaDevices.getSupportedConstraints() as Record<string, boolean | undefined>)
+      : {};
+
+  const audioConstraints: Record<string, unknown> = {};
+  if (supported.suppressLocalAudioPlayback) {
+    audioConstraints.suppressLocalAudioPlayback = false;
+  }
+  if (supported.echoCancellation) {
+    audioConstraints.echoCancellation = false;
+  }
+  if (supported.noiseSuppression) {
+    audioConstraints.noiseSuppression = false;
+  }
+  if (supported.autoGainControl) {
+    audioConstraints.autoGainControl = false;
+  }
+
+  const options: Record<string, unknown> = {
+    video: {
+      displaySurface: "browser",
+    },
+    audio: Object.keys(audioConstraints).length > 0 ? audioConstraints : true,
+    systemAudio: "include",
+    preferCurrentTab: false,
+    selfBrowserSurface: "exclude",
+  };
+
+  return options as DisplayMediaStreamOptions;
 }
 
 /**
@@ -146,21 +195,31 @@ export function downsampleAndConvertToPcm16(
   return result;
 }
 
-export interface MicCaptureController {
+export interface CaptureController {
   stop: () => Promise<void>;
 }
 
-/**
- * Starts microphone capture via getUserMedia + AudioWorklet and emits ~100 ms PCM16LE buffers.
- * Enforces explicit consent before accessing navigator.mediaDevices.getUserMedia.
- */
-export async function startMicCapture(options: {
-  consented: boolean;
-  onChunk: (pcm16Chunk: ArrayBuffer) => void;
-  onTrackEnded?: () => void;
-}): Promise<MicCaptureController> {
-  assertConsentGiven(options.consented);
+export interface SourceStatusChange {
+  micActive: boolean;
+  tabActive: boolean;
+  notice: string;
+}
 
+function stopStreamTracks(stream: MediaStream | null): void {
+  if (!stream) {
+    return;
+  }
+  for (const track of stream.getTracks()) {
+    track.onended = null;
+    track.stop();
+  }
+}
+
+/**
+ * Requests microphone stream after verifying explicit user consent.
+ */
+export async function requestMicStream(consented: boolean): Promise<MediaStream> {
+  assertConsentGiven(consented);
   if (!isBrowserCaptureSupported()) {
     throw new Error("Audio capture is not supported in this browser. Use desktop Chrome or Edge.");
   }
@@ -174,39 +233,106 @@ export async function startMicCapture(options: {
     video: false,
   });
 
-  const audioTrack = stream.getAudioTracks()[0];
-  if (!audioTrack) {
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+  if (stream.getAudioTracks().length === 0) {
+    stopStreamTracks(stream);
     throw new Error("No microphone audio track was found.");
+  }
+  return stream;
+}
+
+/**
+ * Requests browser tab stream via getDisplayMedia after verifying explicit user consent.
+ * Checks that at least one audio track exists; stops all tracks and throws otherwise.
+ */
+export async function requestTabStream(consented: boolean): Promise<MediaStream> {
+  assertConsentGiven(consented);
+  if (!isDisplayMediaSupported()) {
+    throw new Error(
+      "Browser tab capture is not supported in this browser. Use desktop Chrome or Edge.",
+    );
+  }
+
+  const stream = await navigator.mediaDevices.getDisplayMedia(buildTabDisplayMediaOptions());
+  if (stream.getAudioTracks().length === 0) {
+    stopStreamTracks(stream);
+    throw new Error(
+      'No tab audio track was shared. Click "Try again", choose a Browser Tab, and make sure "Share tab audio" is checked.',
+    );
+  }
+
+  return stream;
+}
+
+/**
+ * Starts audio capture for "mic", "tab", or "both" using a single AudioContext and AudioWorklet.
+ * Enforces explicit consent before calling getUserMedia or getDisplayMedia.
+ */
+export async function startAudioCapture(options: {
+  source: MeetingSource;
+  consented: boolean;
+  onChunk: (pcm16Chunk: ArrayBuffer) => void;
+  onSourceStatusChange?: (status: SourceStatusChange) => void;
+  onAllSourcesEnded?: (reason: string) => void;
+}): Promise<CaptureController> {
+  assertConsentGiven(options.consented);
+
+  if (!isBrowserCaptureSupported()) {
+    throw new Error("Audio capture is not supported in this browser. Use desktop Chrome or Edge.");
+  }
+
+  const needsMic = options.source === "mic" || options.source === "both";
+  const needsTab = options.source === "tab" || options.source === "both";
+
+  let micStream: MediaStream | null = null;
+  let tabStream: MediaStream | null = null;
+
+  try {
+    if (needsMic) {
+      micStream = await requestMicStream(options.consented);
+    }
+    if (needsTab) {
+      tabStream = await requestTabStream(options.consented);
+    }
+  } catch (err) {
+    stopStreamTracks(micStream);
+    stopStreamTracks(tabStream);
+    throw err;
   }
 
   let audioContext: AudioContext | null = null;
   let workletNode: AudioWorkletNode | null = null;
-  let sourceNode: MediaStreamAudioSourceNode | null = null;
+  let mixerNode: GainNode | null = null;
   let silentGain: GainNode | null = null;
+  let micSource: MediaStreamAudioSourceNode | null = null;
+  let tabSource: MediaStreamAudioSourceNode | null = null;
   let stopped = false;
+
+  let micActive = Boolean(micStream);
+  let tabActive = Boolean(tabStream);
 
   const stop = async (): Promise<void> => {
     if (stopped) {
       return;
     }
     stopped = true;
-    audioTrack.onended = null;
     if (workletNode) {
       workletNode.port.onmessage = null;
       workletNode.disconnect();
     }
-    if (sourceNode) {
-      sourceNode.disconnect();
+    if (micSource) {
+      micSource.disconnect();
+    }
+    if (tabSource) {
+      tabSource.disconnect();
+    }
+    if (mixerNode) {
+      mixerNode.disconnect();
     }
     if (silentGain) {
       silentGain.disconnect();
     }
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+    stopStreamTracks(micStream);
+    stopStreamTracks(tabStream);
     if (audioContext && audioContext.state !== "closed") {
       await audioContext.close();
     }
@@ -220,7 +346,7 @@ export async function startMicCapture(options: {
 
     await audioContext.audioWorklet.addModule("/audio-processor.js");
 
-    sourceNode = audioContext.createMediaStreamSource(stream);
+    mixerNode = audioContext.createGain();
     workletNode = new AudioWorkletNode(audioContext, "vinxa-pcm16-processor");
     silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
@@ -231,16 +357,77 @@ export async function startMicCapture(options: {
       }
     };
 
-    // Route through a zero-gain node so Chrome/Edge keep pulling render quanta without speaker feedback.
-    sourceNode.connect(workletNode);
+    if (micStream) {
+      micSource = audioContext.createMediaStreamSource(micStream);
+      micSource.connect(mixerNode);
+
+      const handleMicEnded = () => {
+        if (stopped || !micActive) {
+          return;
+        }
+        micActive = false;
+        micSource?.disconnect();
+        stopStreamTracks(micStream);
+
+        if (tabActive) {
+          options.onSourceStatusChange?.({
+            micActive: false,
+            tabActive: true,
+            notice: "Microphone disconnected — continuing with tab audio.",
+          });
+        } else {
+          void stop().then(() => {
+            options.onAllSourcesEnded?.(
+              "Microphone disconnected. Any saved transcript segments have been kept.",
+            );
+          });
+        }
+      };
+
+      for (const track of micStream.getAudioTracks()) {
+        track.onended = handleMicEnded;
+      }
+    }
+
+    if (tabStream) {
+      // Connect only audio tracks from tabStream; keep video tracks unused so stopping them
+      // cannot terminate tab audio capture on Chrome/Edge, while still listening for "ended".
+      const tabAudioOnlyStream = new MediaStream(tabStream.getAudioTracks());
+      tabSource = audioContext.createMediaStreamSource(tabAudioOnlyStream);
+      tabSource.connect(mixerNode);
+
+      const handleTabEnded = () => {
+        if (stopped || !tabActive) {
+          return;
+        }
+        tabActive = false;
+        tabSource?.disconnect();
+        stopStreamTracks(tabStream);
+
+        if (micActive) {
+          options.onSourceStatusChange?.({
+            micActive: true,
+            tabActive: false,
+            notice: "Tab sharing stopped — continuing with microphone audio.",
+          });
+        } else {
+          void stop().then(() => {
+            options.onAllSourcesEnded?.(
+              "Tab sharing stopped. Any saved transcript segments have been kept.",
+            );
+          });
+        }
+      };
+
+      for (const track of tabStream.getTracks()) {
+        track.onended = handleTabEnded;
+      }
+    }
+
+    // Route through a zero-gain node so Chrome/Edge keep pulling render quanta without mic feedback.
+    mixerNode.connect(workletNode);
     workletNode.connect(silentGain);
     silentGain.connect(audioContext.destination);
-
-    audioTrack.onended = () => {
-      if (!stopped) {
-        options.onTrackEnded?.();
-      }
-    };
 
     return { stop };
   } catch (err) {

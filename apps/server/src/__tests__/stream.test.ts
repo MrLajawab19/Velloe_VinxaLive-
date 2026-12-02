@@ -406,16 +406,22 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       }
     }
 
+    let attempts = 0;
     const failingProvider: SttProvider = {
       name: "failing-test",
       supportsDiarization: false,
       async createSession(): Promise<SttSession> {
-        return new FailingSession() as unknown as SttSession;
+        attempts += 1;
+        if (attempts === 1) {
+          return new FailingSession() as unknown as SttSession;
+        }
+        throw new Error("Upstream STT unreachable");
       },
     };
 
     const app = await buildApp(env, {
       createSttProvider: () => failingProvider,
+      sttBackoffMs: [5, 5, 5, 5, 5],
     });
 
     try {
@@ -431,17 +437,17 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
 
       const client = await openWsClient(`${wsBase}/ws/meetings/${id}/stream`);
       client.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      await client.waitForMessage((m) => m.type === "ready" && m.provider === "failing-test");
       await client.waitForMessage((m) => m.type === "status" && m.state === "live");
 
       client.ws.send(new Uint8Array(3200));
-      const errMsg = await client.waitForMessage(
-        (m) => m.type === "status" && m.state === "error" && m.message === "Simulated STT failure",
-      );
+      await client.waitForMessage((m) => m.type === "status" && m.state === "reconnecting");
+      const errMsg = await client.waitForMessage((m) => m.type === "status" && m.state === "error");
       expect(errMsg.type).toBe("status");
-
-      client.ws.send(JSON.stringify({ type: "stop" }));
-      await client.waitForMessage((m) => m.type === "status" && m.state === "done");
       await client.waitForClose();
+
+      const detailRes = await app.inject({ method: "GET", url: `/api/meetings/${id}` });
+      expect(detailRes.json().status).toBe("done");
     } finally {
       await app.close();
     }
