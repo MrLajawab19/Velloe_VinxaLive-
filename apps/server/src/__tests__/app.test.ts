@@ -4,7 +4,10 @@ import { parseEnv } from "../env.js";
 
 describe("GET /api/health", () => {
   it("returns 200 ok and restricts CORS to WEB_ORIGIN", async () => {
-    const env = parseEnv({ WEB_ORIGIN: "http://localhost:3000" });
+    const env = parseEnv({
+      WEB_ORIGIN: "http://localhost:3000",
+      DATABASE_PATH: ":memory:",
+    });
     const app = await buildApp(env);
 
     try {

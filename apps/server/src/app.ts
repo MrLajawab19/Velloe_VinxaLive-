@@ -1,19 +1,101 @@
+import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
 import type { HealthResponse } from "@vinxa/shared";
-import Fastify, { type FastifyInstance } from "fastify";
+import type Database from "better-sqlite3";
+import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest } from "fastify";
+import { openDatabase } from "./db/connection.js";
+import { createMeetingRepository, type MeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
+import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
+
+export interface BuildAppOptions {
+  db?: Database.Database;
+  loggerStream?: Writable;
+}
+
+export interface BuiltApp {
+  app: FastifyInstance;
+  db: Database.Database;
+  repo: MeetingRepository;
+}
 
 /**
- * Builds and configures the Fastify server instance without binding a port.
+ * Masks share tokens in logged request URLs so tokens never appear in server logs.
  */
-export async function buildApp(env: ServerEnv): Promise<FastifyInstance> {
+export function redactShareTokenUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) {
+    return rawUrl;
+  }
+  return rawUrl.replace(/^(\/api\/shared\/)[^/?#]+/, "$1[REDACTED]");
+}
+
+/**
+ * Builds and configures the Fastify server instance, SQLite connection, and routes.
+ */
+export async function buildApp(
+  env: ServerEnv,
+  options: BuildAppOptions = {},
+): Promise<FastifyInstance> {
+  const ownsDb = !options.db;
+  const db = options.db ?? openDatabase(env.DATABASE_PATH);
+  const repo = createMeetingRepository(db, { audioDir: env.AUDIO_DIR });
+
   const app = Fastify({
-    logger: true,
+    logger: {
+      level: "info",
+      ...(options.loggerStream ? { stream: options.loggerStream } : {}),
+      redact: {
+        paths: ["req.headers.authorization", "req.headers.cookie", "*.shareToken", "*.token"],
+        censor: "[REDACTED]",
+      },
+      serializers: {
+        req(request: FastifyRequest) {
+          return {
+            method: request.method,
+            url: redactShareTokenUrl(request.url),
+            host: request.headers.host,
+            remoteAddress: request.ip,
+          };
+        },
+      },
+    },
   });
+
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (_req, body, done) => {
+      if (typeof body === "string" && body.trim() === "") {
+        done(null, undefined);
+        return;
+      }
+      const err = new Error("Unsupported Media Type: send application/json") as FastifyError;
+      err.statusCode = 415;
+      done(err, undefined);
+    },
+  );
+
+  app.setErrorHandler((err: FastifyError, _request, reply) => {
+    const statusCode = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
+    const errorCode = statusCode >= 500 ? "internal_error" : "bad_request";
+    const message = statusCode >= 500 ? "Internal server error" : err.message;
+    return sendApiError(reply, statusCode, errorCode, message);
+  });
+
+  app.setNotFoundHandler((_request, reply) => {
+    return sendApiError(reply, 404, "not_found", "Route not found");
+  });
+
+  if (ownsDb) {
+    app.addHook("onClose", async () => {
+      db.close();
+    });
+  }
 
   await app.register(cors, {
     origin: [env.WEB_ORIGIN],
+    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE", "OPTIONS"],
   });
 
   await app.register(websocket);
@@ -21,6 +103,8 @@ export async function buildApp(env: ServerEnv): Promise<FastifyInstance> {
   app.get("/api/health", async (): Promise<HealthResponse> => {
     return { status: "ok" };
   });
+
+  registerMeetingRoutes(app, repo, { publicBaseUrl: env.PUBLIC_BASE_URL });
 
   return app;
 }

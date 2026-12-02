@@ -1,0 +1,586 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  type ActionItemRecord,
+  type DecisionRecord,
+  type Meeting,
+  type MeetingDetail,
+  type MeetingSegment,
+  type MeetingSource,
+  type MeetingStatus,
+  MeetingSourceSchema,
+  MeetingStatusSchema,
+  type SharedMeetingView,
+  type SpeakerNameMap,
+} from "@vinxa/shared";
+import type Database from "better-sqlite3";
+import { resolveRepoPath } from "./connection.js";
+
+interface RawMeetingRow {
+  id: string;
+  title: string;
+  status: string;
+  source: string;
+  language: string;
+  consent_at: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  summary: string | null;
+  share_token: string | null;
+  audio_path: string | null;
+  created_at: string;
+}
+
+interface RawSegmentRow {
+  id: string;
+  meeting_id: string;
+  idx: number;
+  speaker: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+interface RawDecisionRow {
+  id: string;
+  meeting_id: string;
+  text: string;
+}
+
+interface RawActionItemRow {
+  id: string;
+  meeting_id: string;
+  text: string;
+  owner: string | null;
+  due: string | null;
+}
+
+interface RawSpeakerNameRow {
+  speaker: string;
+  display_name: string;
+}
+
+interface RawSearchRow {
+  meetingId: string;
+  title: string;
+  snippet: string;
+}
+
+export interface SearchHit {
+  meetingId: string;
+  title: string;
+  snippet: string;
+}
+
+export interface CreateMeetingInput {
+  source: MeetingSource;
+  language: string;
+  title?: string;
+  audioPath?: string | null;
+}
+
+export interface InsertSegmentInput {
+  meetingId: string;
+  idx: number;
+  speaker: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface SetNotesInput {
+  title: string;
+  summary: string;
+  decisions: string[];
+  actionItems: Array<{ text: string; owner?: string; due?: string }>;
+  status?: MeetingStatus;
+}
+
+export interface UpdateMeetingInput {
+  title?: string;
+  speakerNames?: Record<string, string>;
+}
+
+function mapMeetingRow(row: RawMeetingRow): Meeting {
+  return {
+    id: row.id,
+    title: row.title,
+    status: MeetingStatusSchema.parse(row.status),
+    source: MeetingSourceSchema.parse(row.source),
+    language: row.language,
+    consentAt: row.consent_at,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    durationMs: row.duration_ms,
+    summary: row.summary,
+    shareToken: row.share_token,
+    audioPath: row.audio_path,
+    createdAt: row.created_at,
+  };
+}
+
+function mapSegmentRow(row: RawSegmentRow): MeetingSegment {
+  return {
+    id: row.id,
+    meetingId: row.meeting_id,
+    idx: row.idx,
+    speaker: row.speaker,
+    startMs: row.start_ms,
+    endMs: row.end_ms,
+    text: row.text,
+  };
+}
+
+function mapDecisionRow(row: RawDecisionRow): DecisionRecord {
+  return {
+    id: row.id,
+    meetingId: row.meeting_id,
+    text: row.text,
+  };
+}
+
+function mapActionItemRow(row: RawActionItemRow): ActionItemRecord {
+  return {
+    id: row.id,
+    meetingId: row.meeting_id,
+    text: row.text,
+    owner: row.owner,
+    due: row.due,
+  };
+}
+
+/**
+ * Escapes arbitrary user search text into quoted FTS5 terms so operators and punctuation cannot throw.
+ */
+function buildSafeFtsQuery(rawQuery: string): string | null {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((token) => token.replace(/[^\p{L}\p{N}_]/gu, ""))
+    .filter((token) => token.length > 0);
+
+  if (tokens.length === 0) {
+    return null;
+  }
+
+  return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(" ");
+}
+
+/**
+ * Resolves an audio path stored relative to AUDIO_DIR and refuses any path escaping AUDIO_DIR.
+ */
+function resolveAudioPathWithinDir(audioDir: string, relativeAudioPath: string): string {
+  const resolvedBase = resolveRepoPath(audioDir);
+  if (path.isAbsolute(relativeAudioPath)) {
+    throw new Error("Refusing to delete audio path outside AUDIO_DIR (absolute path)");
+  }
+  const target = path.resolve(resolvedBase, relativeAudioPath);
+  const rel = path.relative(resolvedBase, target);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error("Refusing to delete audio path outside AUDIO_DIR (path traversal)");
+  }
+  return target;
+}
+
+export interface MeetingRepository {
+  createMeeting(input: CreateMeetingInput): Meeting;
+  getMeeting(id: string): MeetingDetail | null;
+  listMeetings(): Meeting[];
+  updateMeeting(id: string, patch: UpdateMeetingInput): MeetingDetail | null;
+  insertSegment(input: InsertSegmentInput): MeetingSegment;
+  setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null;
+  indexMeeting(meetingId: string): void;
+  searchMeetings(rawQuery: string): SearchHit[];
+  createShareToken(meetingId: string): string | null;
+  revokeShareToken(meetingId: string): boolean;
+  getMeetingByShareToken(token: string): SharedMeetingView | null;
+  hardDeleteMeeting(meetingId: string): Promise<boolean>;
+}
+
+/**
+ * Creates the SQLite-backed meeting repository (single source of SQL in the server).
+ */
+export function createMeetingRepository(
+  db: Database.Database,
+  options: { audioDir: string },
+): MeetingRepository {
+  const stmtInsertMeeting = db.prepare(`
+    INSERT INTO meetings (
+      id, title, status, source, language,
+      consent_at, started_at, ended_at, duration_ms,
+      summary, share_token, audio_path, created_at
+    ) VALUES (
+      @id, @title, @status, @source, @language,
+      @consent_at, @started_at, NULL, NULL,
+      NULL, NULL, @audio_path, @created_at
+    )
+  `);
+
+  const stmtGetMeetingById = db.prepare(`
+    SELECT * FROM meetings WHERE id = ?
+  `);
+
+  const stmtListMeetings = db.prepare(`
+    SELECT * FROM meetings ORDER BY created_at DESC, rowid DESC
+  `);
+
+  const stmtGetSegments = db.prepare(`
+    SELECT * FROM segments WHERE meeting_id = ? ORDER BY idx ASC, rowid ASC
+  `);
+
+  const stmtGetDecisions = db.prepare(`
+    SELECT * FROM decisions WHERE meeting_id = ? ORDER BY rowid ASC
+  `);
+
+  const stmtGetActionItems = db.prepare(`
+    SELECT * FROM action_items WHERE meeting_id = ? ORDER BY rowid ASC
+  `);
+
+  const stmtGetSpeakerNames = db.prepare(`
+    SELECT speaker, display_name FROM speaker_names WHERE meeting_id = ?
+  `);
+
+  const stmtUpdateTitle = db.prepare(`
+    UPDATE meetings SET title = ? WHERE id = ?
+  `);
+
+  const stmtUpsertSpeakerName = db.prepare(`
+    INSERT INTO speaker_names (meeting_id, speaker, display_name)
+    VALUES (?, ?, ?)
+    ON CONFLICT(meeting_id, speaker) DO UPDATE SET display_name = excluded.display_name
+  `);
+
+  const stmtInsertSegment = db.prepare(`
+    INSERT INTO segments (id, meeting_id, idx, speaker, start_ms, end_ms, text)
+    VALUES (@id, @meeting_id, @idx, @speaker, @start_ms, @end_ms, @text)
+  `);
+
+  const stmtUpdateNotesFields = db.prepare(`
+    UPDATE meetings SET title = ?, summary = ?, status = ? WHERE id = ?
+  `);
+
+  const stmtDeleteDecisions = db.prepare(`
+    DELETE FROM decisions WHERE meeting_id = ?
+  `);
+
+  const stmtInsertDecision = db.prepare(`
+    INSERT INTO decisions (id, meeting_id, text) VALUES (?, ?, ?)
+  `);
+
+  const stmtDeleteActionItems = db.prepare(`
+    DELETE FROM action_items WHERE meeting_id = ?
+  `);
+
+  const stmtInsertActionItem = db.prepare(`
+    INSERT INTO action_items (id, meeting_id, text, owner, due) VALUES (?, ?, ?, ?, ?)
+  `);
+
+  const stmtDeleteFtsByMeeting = db.prepare(`
+    DELETE FROM search_idx WHERE meeting_id = ?
+  `);
+
+  const stmtInsertFts = db.prepare(`
+    INSERT INTO search_idx (
+      meeting_id, title, summary, segments_text, decisions_text, action_items_text
+    ) VALUES (?, ?, ?, ?, ?, ?)
+  `);
+
+  const stmtSearchFts = db.prepare(`
+    SELECT
+      s.meeting_id AS meetingId,
+      m.title AS title,
+      COALESCE(
+        NULLIF(snippet(search_idx, 3, '<mark>', '</mark>', '...', 16), ''),
+        NULLIF(snippet(search_idx, 2, '<mark>', '</mark>', '...', 16), ''),
+        snippet(search_idx, 1, '<mark>', '</mark>', '...', 16)
+      ) AS snippet
+    FROM search_idx s
+    JOIN meetings m ON m.id = s.meeting_id
+    WHERE search_idx MATCH ?
+    ORDER BY rank
+  `);
+
+  const stmtGetShareToken = db.prepare(`
+    SELECT share_token FROM meetings WHERE id = ?
+  `);
+
+  const stmtSetShareToken = db.prepare(`
+    UPDATE meetings SET share_token = ? WHERE id = ?
+  `);
+
+  const stmtRevokeShareToken = db.prepare(`
+    UPDATE meetings SET share_token = NULL WHERE id = ?
+  `);
+
+  const stmtGetMeetingByShareToken = db.prepare(`
+    SELECT * FROM meetings WHERE share_token = ?
+  `);
+
+  const stmtDeleteMeeting = db.prepare(`
+    DELETE FROM meetings WHERE id = ?
+  `);
+
+  function loadMeetingDetail(row: RawMeetingRow): MeetingDetail {
+    const meeting = mapMeetingRow(row);
+    const segments = (stmtGetSegments.all(meeting.id) as RawSegmentRow[]).map(mapSegmentRow);
+    const decisions = (stmtGetDecisions.all(meeting.id) as RawDecisionRow[]).map(mapDecisionRow);
+    const actionItems = (stmtGetActionItems.all(meeting.id) as RawActionItemRow[]).map(
+      mapActionItemRow,
+    );
+    const speakerRows = stmtGetSpeakerNames.all(meeting.id) as RawSpeakerNameRow[];
+    const speakerNames: SpeakerNameMap = {};
+    for (const entry of speakerRows) {
+      speakerNames[entry.speaker] = entry.display_name;
+    }
+
+    return {
+      ...meeting,
+      segments,
+      decisions,
+      actionItems,
+      speakerNames,
+    };
+  }
+
+  function indexMeetingInternal(meetingId: string): void {
+    const row = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+    if (!row) {
+      return;
+    }
+
+    const segmentsText = (stmtGetSegments.all(meetingId) as RawSegmentRow[])
+      .map((s) => s.text)
+      .join(" ");
+    const decisionsText = (stmtGetDecisions.all(meetingId) as RawDecisionRow[])
+      .map((d) => d.text)
+      .join(" ");
+    const actionItemsText = (stmtGetActionItems.all(meetingId) as RawActionItemRow[])
+      .map((a) => (a.owner ? `${a.text} ${a.owner}` : a.text))
+      .join(" ");
+
+    stmtDeleteFtsByMeeting.run(meetingId);
+    stmtInsertFts.run(
+      meetingId,
+      row.title,
+      row.summary ?? "",
+      segmentsText,
+      decisionsText,
+      actionItemsText,
+    );
+  }
+
+  return {
+    createMeeting(input: CreateMeetingInput): Meeting {
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const status = MeetingStatusSchema.parse("recording");
+      const source = MeetingSourceSchema.parse(input.source);
+      const title = input.title?.trim() || "Untitled meeting";
+      const audioPath = input.audioPath ?? null;
+
+      stmtInsertMeeting.run({
+        id,
+        title,
+        status,
+        source,
+        language: input.language,
+        consent_at: now,
+        started_at: now,
+        audio_path: audioPath,
+        created_at: now,
+      });
+
+      const created = stmtGetMeetingById.get(id) as RawMeetingRow;
+      return mapMeetingRow(created);
+    },
+
+    getMeeting(id: string): MeetingDetail | null {
+      const row = stmtGetMeetingById.get(id) as RawMeetingRow | undefined;
+      return row ? loadMeetingDetail(row) : null;
+    },
+
+    listMeetings(): Meeting[] {
+      const rows = stmtListMeetings.all() as RawMeetingRow[];
+      return rows.map(mapMeetingRow);
+    },
+
+    updateMeeting(id: string, patch: UpdateMeetingInput): MeetingDetail | null {
+      const tx = db.transaction((): MeetingDetail | null => {
+        const existing = stmtGetMeetingById.get(id) as RawMeetingRow | undefined;
+        if (!existing) {
+          return null;
+        }
+
+        if (patch.title !== undefined) {
+          stmtUpdateTitle.run(patch.title, id);
+        }
+
+        if (patch.speakerNames !== undefined) {
+          for (const [speaker, displayName] of Object.entries(patch.speakerNames)) {
+            stmtUpsertSpeakerName.run(id, speaker, displayName);
+          }
+        }
+
+        const updated = stmtGetMeetingById.get(id) as RawMeetingRow;
+        return loadMeetingDetail(updated);
+      });
+
+      return tx();
+    },
+
+    insertSegment(input: InsertSegmentInput): MeetingSegment {
+      const id = crypto.randomUUID();
+      stmtInsertSegment.run({
+        id,
+        meeting_id: input.meetingId,
+        idx: input.idx,
+        speaker: input.speaker,
+        start_ms: input.startMs,
+        end_ms: input.endMs,
+        text: input.text,
+      });
+
+      return {
+        id,
+        meetingId: input.meetingId,
+        idx: input.idx,
+        speaker: input.speaker,
+        startMs: input.startMs,
+        endMs: input.endMs,
+        text: input.text,
+      };
+    },
+
+    setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null {
+      const status = MeetingStatusSchema.parse(notes.status ?? "done");
+      const tx = db.transaction((): MeetingDetail | null => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return null;
+        }
+
+        stmtUpdateNotesFields.run(notes.title, notes.summary, status, meetingId);
+        stmtDeleteDecisions.run(meetingId);
+        for (const text of notes.decisions) {
+          stmtInsertDecision.run(crypto.randomUUID(), meetingId, text);
+        }
+
+        stmtDeleteActionItems.run(meetingId);
+        for (const item of notes.actionItems) {
+          stmtInsertActionItem.run(
+            crypto.randomUUID(),
+            meetingId,
+            item.text,
+            item.owner ?? null,
+            item.due ?? null,
+          );
+        }
+
+        const updated = stmtGetMeetingById.get(meetingId) as RawMeetingRow;
+        return loadMeetingDetail(updated);
+      });
+
+      return tx();
+    },
+
+    indexMeeting(meetingId: string): void {
+      const tx = db.transaction(() => {
+        indexMeetingInternal(meetingId);
+      });
+      tx();
+    },
+
+    searchMeetings(rawQuery: string): SearchHit[] {
+      const ftsQuery = buildSafeFtsQuery(rawQuery);
+      if (!ftsQuery) {
+        return [];
+      }
+      const rows = stmtSearchFts.all(ftsQuery) as RawSearchRow[];
+      return rows;
+    },
+
+    createShareToken(meetingId: string): string | null {
+      const tx = db.transaction((): string | null => {
+        const existing = stmtGetShareToken.get(meetingId) as
+          { share_token: string | null } | undefined;
+        if (!existing) {
+          return null;
+        }
+        if (existing.share_token) {
+          return existing.share_token;
+        }
+
+        const token = crypto.randomBytes(32).toString("base64url");
+        stmtSetShareToken.run(token, meetingId);
+        return token;
+      });
+
+      return tx();
+    },
+
+    revokeShareToken(meetingId: string): boolean {
+      const info = stmtRevokeShareToken.run(meetingId);
+      return info.changes > 0;
+    },
+
+    getMeetingByShareToken(token: string): SharedMeetingView | null {
+      const row = stmtGetMeetingByShareToken.get(token) as RawMeetingRow | undefined;
+      if (!row) {
+        return null;
+      }
+      const detail = loadMeetingDetail(row);
+      return {
+        id: detail.id,
+        title: detail.title,
+        status: detail.status,
+        source: detail.source,
+        language: detail.language,
+        startedAt: detail.startedAt,
+        endedAt: detail.endedAt,
+        durationMs: detail.durationMs,
+        summary: detail.summary,
+        createdAt: detail.createdAt,
+        segments: detail.segments,
+        decisions: detail.decisions,
+        actionItems: detail.actionItems,
+        speakerNames: detail.speakerNames,
+      };
+    },
+
+    async hardDeleteMeeting(meetingId: string): Promise<boolean> {
+      const tx = db.transaction((): { deleted: boolean; audioPath: string | null } => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return { deleted: false, audioPath: null };
+        }
+
+        // Delete FTS5 rows explicitly (FTS5 virtual tables do not support ON DELETE CASCADE).
+        stmtDeleteFtsByMeeting.run(meetingId);
+        // Clear share token and remove meeting row (cascades to segments, decisions, action_items, highlights, speaker_names).
+        stmtSetShareToken.run(null, meetingId);
+        stmtDeleteMeeting.run(meetingId);
+
+        return { deleted: true, audioPath: existing.audio_path };
+      });
+
+      const result = tx();
+      if (!result.deleted) {
+        return false;
+      }
+
+      // Truncate the WAL file so deleted content does not linger on disk in -wal or .db pages.
+      if (db.name !== "" && db.name !== ":memory:") {
+        db.pragma("wal_checkpoint(TRUNCATE)");
+      }
+
+      if (result.audioPath) {
+        const resolvedAudioPath = resolveAudioPathWithinDir(options.audioDir, result.audioPath);
+        await fs.promises.rm(resolvedAudioPath, { force: true });
+      }
+
+      return true;
+    },
+  };
+}

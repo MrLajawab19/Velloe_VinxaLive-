@@ -21,6 +21,8 @@ Every package installed in the Vinxa Live monorepo and why it exists.
 
 ## `apps/server`
 
+- `better-sqlite3`: Synchronous SQLite3 driver with built-in FTS5 support for local meeting storage and search.
+- `@types/better-sqlite3` (`devDependencies`): TypeScript type definitions for `better-sqlite3`.
 - `fastify`: Fast, low-overhead HTTP server for REST endpoints and WebSocket upgrades.
 - `@fastify/websocket`: Official Fastify plugin for long-lived WebSocket connections.
 - `@fastify/cors`: Restricts browser CORS access to the configured `WEB_ORIGIN`.

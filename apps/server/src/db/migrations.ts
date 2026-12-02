@@ -1,0 +1,102 @@
+import type Database from "better-sqlite3";
+
+interface Migration {
+  version: number;
+  name: string;
+  up: (db: Database.Database) => void;
+}
+
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: "initial_schema",
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE meetings (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          source TEXT NOT NULL,
+          language TEXT NOT NULL,
+          consent_at TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          duration_ms INTEGER,
+          summary TEXT,
+          share_token TEXT UNIQUE,
+          audio_path TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE segments (
+          id TEXT PRIMARY KEY,
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          idx INTEGER NOT NULL,
+          speaker TEXT NOT NULL,
+          start_ms INTEGER NOT NULL,
+          end_ms INTEGER NOT NULL,
+          text TEXT NOT NULL
+        );
+
+        CREATE TABLE decisions (
+          id TEXT PRIMARY KEY,
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          text TEXT NOT NULL
+        );
+
+        CREATE TABLE action_items (
+          id TEXT PRIMARY KEY,
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          text TEXT NOT NULL,
+          owner TEXT,
+          due TEXT
+        );
+
+        CREATE TABLE highlights (
+          id TEXT PRIMARY KEY,
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          at_ms INTEGER NOT NULL,
+          label TEXT NOT NULL
+        );
+
+        CREATE TABLE speaker_names (
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          speaker TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          PRIMARY KEY (meeting_id, speaker)
+        );
+
+        CREATE INDEX idx_meetings_created_at ON meetings(created_at DESC);
+        CREATE INDEX idx_segments_meeting_idx ON segments(meeting_id, idx);
+
+        CREATE VIRTUAL TABLE search_idx USING fts5(
+          meeting_id UNINDEXED,
+          title,
+          summary,
+          segments_text,
+          decisions_text,
+          action_items_text
+        );
+      `);
+    },
+  },
+];
+
+/**
+ * Runs pending SQLite schema migrations atomically using PRAGMA user_version.
+ */
+export function runMigrations(db: Database.Database): void {
+  const currentVersion = db.pragma("user_version", { simple: true }) as number;
+
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= currentVersion) {
+      continue;
+    }
+
+    const apply = db.transaction(() => {
+      migration.up(db);
+      db.pragma(`user_version = ${migration.version}`);
+    });
+    apply();
+  }
+}
