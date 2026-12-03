@@ -1,108 +1,104 @@
 # Manual Test Checklist (Phases 2–6)
 
-Run the app locally with mock providers:
+Run the app locally (`npm run dev`, or with real providers configured in `.env` after `npm run check:providers`):
 
-```bash
-npm run dev
-```
-
-Verify each item in **desktop Chrome** and **desktop Edge**:
+> **Verification status:** Automated unit/integration Vitest suites (109 tests) and CLI simulator (`npm run sim`, `npm run sim -- --demo`, `npm run seed`) pass against mocks/fakes. Every browser UI, hardware audio, LAN device, and real-cloud item below is marked **`[Needs human check]`** until verified interactively in desktop **Chrome** and **Edge**.
 
 ## Phase 2 & Core Capture
 
-1. **Consent blocks capture:**
+1. **[Needs human check] Consent blocks capture:**
    - Open `http://localhost:3000`, click **Start recording**.
    - Confirm the browser does **not** prompt for microphone or screen/tab access before clicking **"I understand and everyone present has agreed"**.
    - Select **Microphone**, **Browser tab**, and **Both** in turn and confirm the consent statement updates per source (mentioning shared browser tab audio and other participants' voices for Tab/Both).
-2. **Microphone only (`mic`):**
+2. **[Needs human check] Microphone only (`mic`):**
    - Allow microphone access and click **"I understand and everyone present has agreed"**.
    - Confirm the recording indicator displays `Recording · Microphone` with pulsing red dot, elapsed `mm:ss` timer, `Latency: n/a (mock)`, and `● Recording` browser tab title.
    - Deny microphone permission in a separate check and confirm a friendly error with **Try again** appears and no empty meeting remains on `/`.
-3. **Live transcript & Stop flow:**
+3. **[Needs human check] Live transcript & Stop flow:**
    - Confirm partial (lighter italic) text updates and commits to `Speaker N` lines with `mm:ss` timestamps.
    - Scroll up and confirm **Jump to live** appears and snaps back to bottom.
    - Click **Stop recording** and confirm navigation to `/meetings/[id]` with status `done` and saved transcript.
-4. **Refresh / tab close mid-recording recovery:**
+4. **[Needs human check] Refresh / tab close mid-recording recovery:**
    - Refresh (`F5`) mid-recording after at least 1 final line; confirm `/` lists the meeting as `done` with saved segments intact.
-5. **Unsupported browser check:**
+5. **[Needs human check] Unsupported browser check:**
    - When `getUserMedia` or `AudioWorkletNode` is missing, confirm `/record` shows the unsupported-browser message.
 
 ## Phase 3a: Tab Audio, Mixing, and Reconnect
 
-6. **Browser tab only (`tab`):**
+6. **[Needs human check] Browser tab only (`tab`):**
    - Open a second browser tab playing speech/audio (e.g. a video or meeting tab).
    - On `/record`, select **Browser tab** and click **"I understand and everyone present has agreed"**.
    - Verify the Vinxa tab itself is excluded from the picker (`selfBrowserSurface: "exclude"`), select the target **Browser Tab** with **Share tab audio** checked, and click **Share**.
    - Confirm the indicator shows `Recording · Tab`, tab audio remains audible locally, and live transcript appears.
-7. **Tab without "Share tab audio" checkbox (or cancelled picker):**
+7. **[Needs human check] Tab without "Share tab audio" checkbox (or cancelled picker):**
    - Select **Browser tab**, confirm consent, and either click **Cancel** in the browser picker or uncheck **Share tab audio** before sharing.
    - Confirm a clear error message with a **Try again** button appears, all tracks are stopped, and no empty meeting is left on `/`.
    - Note if `InvalidStateError` (transient activation expired) occurs after slow API creation: clicking **Try again** opens the picker cleanly on a fresh gesture.
-8. **Both (`Mic + Tab`) — use headphones to avoid echo:**
+8. **[Needs human check] Both (`Mic + Tab`) — use headphones to avoid echo:**
    - Put on **headphones** so tab playback does not feed back into your microphone.
    - Select **Both (Mic + Tab)**, confirm consent, grant microphone access, and share a browser tab with audio.
    - Confirm the indicator shows `Recording · Mic + Tab`.
-9. **Stop sharing mid-recording:**
+9. **[Needs human check] Stop sharing mid-recording:**
    - In **Browser tab** mode, click Chrome/Edge's **Stop sharing** banner button mid-recording.
    - Confirm capture stops gracefully, the meeting finalizes to `done`, and saved segments are kept.
-10. **Unplug microphone in Both mode:**
+10. **[Needs human check] Unplug microphone in Both mode:**
     - In **Both (Mic + Tab)** mode, disconnect/mute-end the microphone hardware track while tab sharing stays active.
     - Confirm a visible notice states `"Microphone disconnected — continuing with tab audio."`, the indicator updates to `Tab`, and recording continues without stopping.
-11. **Drop network briefly (reconnect recovery):**
+11. **[Needs human check] Drop network briefly (reconnect recovery):**
     - With a live streaming provider (or simulated drop), temporarily disconnect the network / drop the upstream STT connection mid-recording.
     - Confirm the `"Reconnecting..."` banner appears, audio buffers locally, and once connectivity returns within 5 attempts the banner clears back to `Status: live` with monotonic timestamps.
 
 ## Phase 4: Notes Generation & Regeneration
 
-12. **Automatic background notes after stopping:**
+12. **[Needs human check] Automatic background notes after stopping:**
     - Record at least one final segment and click **Stop recording**.
     - Confirm the app navigates immediately to `/meetings/[id]` without blocking on the LLM; if still generating, confirm the `"Generating notes..."` spinner polls cleanly and transitions automatically to `"Ready"` (`status: "done"`).
     - Confirm `/` displays status badges (`Generating notes`, `Ready`, `Notes failed`, `Recording`).
-13. **Structured notes display:**
+13. **[Needs human check] Structured notes display:**
     - On `/meetings/[id]` when `status === "done"`, verify the **Summary**, **Decisions** (or `"No decisions were recorded"`), **Action items** (with owner or `"Unassigned"`, or `"No action items were recorded"`), and timestamped transcript render cleanly.
-14. **Empty / zero-segment recording:**
+14. **[Needs human check] Empty / zero-segment recording:**
     - Start a recording and click **Stop recording** before any final transcript segment arrives.
     - Confirm the meeting finishes directly as `"done"` and displays `"No speech was captured in this recording."` without showing a notes failure.
-15. **Regenerate notes & error recovery:**
+15. **[Needs human check] Regenerate notes & error recovery:**
     - Click **Regenerate notes** on a completed meeting (`done`) and confirm it transitions through `"Generating notes..."` back to `"Ready"`.
     - When a meeting is in `notes_failed`, confirm the transcript remains visible alongside a **Retry notes** button.
     - If regeneration fails on a meeting that already had good notes (`lastNotesError !== null`), confirm the warning `"Regeneration failed, showing previous notes."` appears while the previous notes remain intact.
 
 ## Phase 5: Library, Search, Export, Share, Delete
 
-16. **Library search & XSS safety:**
+16. **[Needs human check] Library search & XSS safety:**
     - On `/`, type a word from a meeting title, summary, transcript segment, decision, or action item into **Search meetings** (at least 2 characters).
     - Confirm results update after ~250 ms debounce, highlight matches cleanly, and clearing the input restores the Recent meetings list.
     - Search for a non-existent keyword (`zzzznotfound`) and confirm `"No meetings match"` is displayed.
-17. **Markdown & PDF exports in real viewers:**
+17. **[Needs human check] Markdown & PDF exports in real viewers:**
     - On `/meetings/[id]` (for a `done` meeting), click **Export Markdown** and open the downloaded `.md` file in a Markdown viewer/editor; confirm `# Title`, metadata, Summary, Decisions, Action items, and timestamped Transcript appear in order with speaker names.
     - Click **Export PDF** and open the downloaded `.pdf` file in Adobe Reader / Edge / Chrome PDF viewer; confirm formatting, `"Page X of Y"` footers, and visual glyph/conjunct rendering (including Hindi strings such as `क्ष, ज्ञ, श्री` if present in the meeting).
     - Verify both Export buttons are disabled while `status` is `"recording"` or `"finalizing"`.
-18. **Share link (private window & LAN phone):**
+18. **[Needs human check] Share link (private window & LAN phone):**
     - On `/meetings/[id]`, click **Share**, click **Copy**, and confirm `"Copied"` appears.
     - Open the copied `/shared/<token>` URL in a browser **Incognito / Private window**; confirm the `"Shared read-only notes"` banner, notes, and transcript render with no Edit, Delete, Share, or Export buttons.
     - On another device (phone/laptop) on the same Wi-Fi using `npm run dev:lan` with `PUBLIC_BASE_URL` / `WEB_ORIGIN` set to the host's LAN IP (e.g. `http://192.168.1.42:3000`), open the shared URL and confirm it loads read-only notes over plain HTTP.
     - Click **Stop sharing**, confirm `"Anyone with the link will lose access"`, and reload the private window -> confirm HTTP `404` and `"This link is no longer available"`.
-19. **Permanent Delete confirmation & cleanup:**
+19. **[Needs human check] Permanent Delete confirmation & cleanup:**
     - On both `/` and `/meetings/[id]`, click **Delete** and verify Cancel is focused by default, Escape closes the dialog and restores focus, and the permanent-loss warning lists transcript, notes, search index, share link, and audio.
     - Confirm deletion, verify navigation back to `/`, confirm searching for the deleted meeting shows `"No meetings match"`, and confirm any previously created `/shared/<token>` returns `"This link is no longer available"`.
 
 ## Phase 6: Demo Mode, Speaker Rename, Health Gate & Accessibility
 
-20. **Idempotent DB seed (`npm run seed`):**
+20. **Idempotent DB seed (`npm run seed`):** _(CLI pass verified; confirm DB browser state if desired)_
     - Run `npm run seed` twice against mock defaults; verify 3 `Demo (simulated)` meetings (including mixed Hindi + English) are created on run 1, skipped on run 2 (identical counts), and non-demo meetings are untouched.
     - Verify `NODE_ENV=production` causes `npm run seed` to exit with a non-zero status and clear refusal message.
-21. **Demo Mode on `/record`:**
+21. **[Needs human check] Demo Mode on `/record`:**
     - Select **Demo mode (simulated conversation, no microphone)**; verify confirmation text clearly states nothing is recorded and conversation is simulated.
     - Confirm clicking **Start simulated demo** does **not** trigger microphone or screen/tab permission prompts, displays the persistent `Demo (simulated), not your voice` banner and `Simulated` source badge, streams mock utterances, and navigates cleanly on Stop.
     - Confirm Demo meetings render `Demo (simulated)` and `Source: Simulated` (never `"Microphone"`) on `/`, `/meetings/[id]`, `/shared/<token>`, `.md`, and `.pdf`.
-22. **Health gate on `/record` & provider badge on `/`:**
+22. **[Needs human check] Health gate on `/record` & provider badge on `/`:**
     - On `/`, verify header pill shows `Mock providers` (or `Live: <stt> + <llm>`) with tooltip and no secret/model/endpoint leakage.
     - Stop the backend server while on `/record`: verify `"Cannot reach the server"` appears with **Retry**, **Start** is disabled, and restarting the backend re-enables **Start** automatically within 5 seconds (or immediately on **Retry**).
-23. **Inline title edit & speaker rename:**
+23. **[Needs human check] Inline title edit & speaker rename:**
     - On `/meetings/[id]`, click **Edit title**, edit text (`Enter` saves, `Escape` cancels), reload page, and confirm title persists and FTS search matches the new title.
     - Click **Rename** on `Speaker 1`, test invalid duplicate / `Speaker 2` conflict error, save a valid name (e.g. `Priya *Lead*`), and verify transcript rows, Action Item owners, Markdown/PDF exports, and `/shared/[token]` reflect the new name alongside the summary helper note. Click **Reset** to restore `Speaker 1`.
-24. **404 boundary, responsive mobile layout (375px), & keyboard/reduced-motion:**
+24. **[Needs human check] 404 boundary, responsive mobile layout (375px), & keyboard/reduced-motion:**
     - Visit `/meetings/nonexistent-id` and `/does-not-exist`: confirm friendly 404 states with **Back to meetings**.
     - Inspect `/`, `/record`, `/meetings/[id]` at `375px` viewport width with no horizontal overflow or clipped buttons.
     - Press `Tab` at page top to verify **Skip to content** link focuses `#main-content`; test with OS/browser Reduced Motion enabled to confirm pulse/spin animations stop.

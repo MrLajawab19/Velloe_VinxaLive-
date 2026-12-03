@@ -69,3 +69,8 @@ Static TTF fonts bundled with `apps/server` for PDF export (`SIL Open Font Licen
   - Release / Archive path: `NotoSansDevanagari-v2.007` (`NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Bold.ttf`)
   - Source URL: `https://github.com/notofonts/devanagari/releases/download/NotoSansDevanagari-v2.007/NotoSansDevanagari-v2.007.zip`
   - SHA-256: `6A09C8D797CFC803D32CDC731E809424D74CBAFF59F503DE34ADE421A08E5BC2`
+
+## Tracked Sample Fixtures (`fixtures/`)
+
+- **`fixtures/sample.wav`** (`320,044` bytes): Synthetic 10-second 16 kHz mono PCM16LE 440 Hz test tone generated in-repo by [scripts/generate-sample-wav.ts](file:///D:/Velloe/scripts/generate-sample-wav.ts) (no third-party audio asset).
+- **`fixtures/sample-transcript.json`**: Authored in-repo sample utterances for offline `MockSttProvider` playback and tests.

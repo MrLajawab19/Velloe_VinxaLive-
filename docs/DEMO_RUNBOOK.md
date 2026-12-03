@@ -4,6 +4,20 @@
 
 ---
 
+## Pre-Event Human Checklist (Complete Before Submission / Stage)
+
+Automated Vitest suites and mock CLI simulators pass, but the following hardware, cloud-key, and real-browser checks still require human verification:
+
+- [ ] **Real-provider check:** Configure real STT/LLM credentials in `.env` and run `npm run check:providers` (`OK`).
+- [ ] **Two-person live test:** Record two people speaking in one room + across a call and inspect diarization (`Speaker 1` / `Speaker 2`) and summary accuracy.
+- [ ] **Real-speech latency measurement:** Run `npm run measure-latency -- <private-16k-wav>` against live STT, confirm `p95 < 2000 ms`, and fill `[FILL IN p50/p95 after real test]` in docs.
+- [ ] **Hindi PDF visual check:** Seed data (`npm run seed`), click **Export PDF** on the bilingual Hindi/English meeting, and visually verify Devanagari conjuncts (`क्ष`, `ज्ञ`, `श्री`) in Adobe Reader / Chrome / Edge.
+- [ ] **375px mobile viewport check:** Open `/`, `/record`, and `/meetings/[id]` at `375px` width in DevTools and verify zero clipping or horizontal scroll.
+- [ ] **Phone on LAN share check:** Start `npm run dev:lan` with your LAN IP in `.env`, share a meeting, and open `/shared/<token>` on a phone over the same Wi-Fi.
+- [ ] **Tab-capture check in Chrome and Edge:** Test `Browser tab` and `Both (Mic + Tab)` (with headphones) in both latest desktop Chrome and Microsoft Edge.
+
+---
+
 ## 1. Pre-Demo Checklist (T-30 minutes)
 
 Run from repository root (`D:\Velloe`):
