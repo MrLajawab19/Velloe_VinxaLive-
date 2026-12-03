@@ -82,6 +82,11 @@ npm run check:providers
 
 To switch back to offline mock mode anytime, set `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` in `.env` and restart `npm run dev`.
 
+### Troubleshooting Cloud Provider Environment
+
+- **Existing shell variables override `.env`:** Server startup uses `dotenv.config(...)` without overriding existing environment variables (`override: false` default). If `LLM_PROVIDER`, `LLM_MODEL`, or `LLM_ENDPOINT` is already set in your OS or shell (`$env:LLM_MODEL` in PowerShell or exported variables in bash), changes in `.env` will not take effect until you unset or update the shell variable.
+- **`LlmModelNotFoundError` (HTTP 404):** `LLM_MODEL` must be a bare model ID (for example `gemini-2.5-flash` without quotes or a `models/` prefix, both of which `env.ts` strips automatically) and `LLM_ENDPOINT` must omit trailing paths/slashes if left at the default. Run `npm run check:providers -- --debug` to inspect the resolved provider, normalized `[LLM_MODEL]`, request host/path (no secrets), and any shell-vs-`.env` variable conflicts.
+
 ---
 
 ## Tests, Simulator & Seed

@@ -42,6 +42,16 @@ export class LlmResponseError extends Error {
   }
 }
 
+export const LLM_NOT_FOUND_MESSAGE =
+  "Model or endpoint not found: check LLM_MODEL (bare name, no 'models/' prefix) and LLM_ENDPOINT";
+
+export class LlmModelNotFoundError extends LlmResponseError {
+  constructor() {
+    super(LLM_NOT_FOUND_MESSAGE, 404);
+    this.name = "LlmModelNotFoundError";
+  }
+}
+
 export class LlmMaxTokensError extends LlmResponseError {
   constructor(message = "LLM output hit maxOutputTokens limit") {
     super(message);
@@ -247,6 +257,9 @@ export function validateParsedJson<T>(
 export function throwForHttpStatus(status: number, vendor: LlmVendor): never {
   if (status === 401 || status === 403) {
     throw new LlmAuthError("LLM key rejected");
+  }
+  if (status === 404) {
+    throw new LlmModelNotFoundError();
   }
   if (status === 429) {
     throw new LlmTransientError(`${vendor} rate limited (HTTP 429)`);

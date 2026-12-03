@@ -1,5 +1,19 @@
-import { describe, expect, it } from "vitest";
-import { parseEnv } from "../env.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { findOverriddenEnvVars, parseEnv } from "../env.js";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 describe("parseEnv", () => {
   it("applies safe mock defaults when variables are omitted", () => {
@@ -87,5 +101,46 @@ describe("parseEnv", () => {
     expect(() => parseEnv({ LLM_PROVIDER: "unknown-llm" })).toThrow(
       /Invalid environment configuration[\s\S]*LLM_PROVIDER/,
     );
+  });
+
+  it("normalizes LLM_MODEL (whitespace, surrounding quotes, models/ prefix) and LLM_ENDPOINT (whitespace, quotes, trailing slashes)", () => {
+    const env = parseEnv({
+      LLM_PROVIDER: "gemini",
+      LLM_API_KEY: "test-key",
+      LLM_MODEL: '  "models/gemini-2.5-flash"  ',
+      LLM_ENDPOINT: "  'https://proxy.example.test///'  ",
+    });
+    expect(env.LLM_MODEL).toBe("gemini-2.5-flash");
+    expect(env.LLM_ENDPOINT).toBe("https://proxy.example.test");
+
+    const singleQuoted = parseEnv({
+      LLM_PROVIDER: "gemini",
+      LLM_API_KEY: "test-key",
+      LLM_MODEL: "'models/gemini-custom'",
+      LLM_ENDPOINT: '""',
+    });
+    expect(singleQuoted.LLM_MODEL).toBe("gemini-custom");
+    expect(singleQuoted.LLM_ENDPOINT).toBe("");
+  });
+
+  it("detects when process.env overrides keys set in .env without returning values", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinxa-env-test-"));
+    tempDirs.push(dir);
+    const envPath = path.join(dir, ".env");
+    fs.writeFileSync(
+      envPath,
+      "LLM_PROVIDER=gemini\nLLM_MODEL=gemini-2.5-flash\nLLM_ENDPOINT=\n",
+      "utf8",
+    );
+
+    const conflicts = findOverriddenEnvVars(
+      ["LLM_PROVIDER", "LLM_MODEL", "LLM_ENDPOINT"],
+      {
+        LLM_PROVIDER: "openai",
+        LLM_MODEL: "gemini-2.5-flash",
+      },
+      envPath,
+    );
+    expect(conflicts).toEqual(["LLM_PROVIDER"]);
   });
 });

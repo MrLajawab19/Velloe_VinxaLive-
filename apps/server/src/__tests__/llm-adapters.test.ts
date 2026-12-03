@@ -12,9 +12,11 @@ import { parseEnv } from "../env.js";
 import { AnthropicLlmProvider } from "../providers/llm-anthropic.js";
 import { GeminiLlmProvider } from "../providers/llm-gemini.js";
 import {
+  LLM_NOT_FOUND_MESSAGE,
   LlmAuthError,
   LlmBlockedError,
   LlmMaxTokensError,
+  LlmModelNotFoundError,
   LlmResponseError,
   LlmTransientError,
 } from "../providers/llm-http.js";
@@ -294,6 +296,56 @@ describe("Cloud LLM adapters (Gemini, OpenAI, Anthropic)", () => {
     expect(fallbackGenConfig.responseMimeType).toBe("application/json");
     expect(fallbackGenConfig.responseJsonSchema).toBeUndefined();
     expect(fallbackGenConfig.thinkingConfig).toBeUndefined();
+  });
+
+  it("maps HTTP 404 across Gemini, OpenAI, and Anthropic to LlmModelNotFoundError without leaking keys, request body, or response body", async () => {
+    const secretKey = "secret-404-key-xyz";
+    const secretPrompt = "SENSITIVE_PROMPT_SHOULD_NOT_LEAK";
+    const secretVendorBody = "VENDOR_404_BODY_SECRET";
+
+    const make404Fetch = () => async () =>
+      new Response(JSON.stringify({ error: { message: secretVendorBody } }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const providers = [
+      new GeminiLlmProvider({
+        apiKey: secretKey,
+        model: "missing-gemini-model",
+        fetchFn: make404Fetch(),
+      }),
+      new OpenAiLlmProvider({
+        apiKey: secretKey,
+        model: "missing-openai-model",
+        fetchFn: make404Fetch(),
+      }),
+      new AnthropicLlmProvider({
+        apiKey: secretKey,
+        model: "missing-anthropic-model",
+        fetchFn: make404Fetch(),
+      }),
+    ];
+
+    for (const provider of providers) {
+      let caught: unknown;
+      try {
+        await provider.generateJson({
+          system: secretPrompt,
+          user: secretPrompt,
+          schema: StrictSampleSchema,
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(LlmModelNotFoundError);
+      expect((caught as Error).name).toBe("LlmModelNotFoundError");
+      expect((caught as Error).message).toBe(LLM_NOT_FOUND_MESSAGE);
+      expect((caught as Error).message).not.toContain(secretKey);
+      expect((caught as Error).message).not.toContain(secretPrompt);
+      expect((caught as Error).message).not.toContain(secretVendorBody);
+    }
   });
 
   it("builds OpenAI strict json_schema request, omits null optional fields, enforces Zod limits, and supports abort/timeout", async () => {

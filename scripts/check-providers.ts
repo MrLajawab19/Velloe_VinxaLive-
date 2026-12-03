@@ -1,20 +1,28 @@
 import { NotesOutputSchema } from "@vinxa/shared";
 import { z } from "zod";
-import { loadEnv, type ServerEnv } from "../apps/server/src/env.js";
+import { findOverriddenEnvVars, loadEnv, type ServerEnv } from "../apps/server/src/env.js";
 import { buildTranscriptPrompts } from "../apps/server/src/notes/prompts.js";
 import { scrubSttSecrets } from "../apps/server/src/providers/deepgram-stt.js";
-import { createLlmProvider, createSttProvider } from "../apps/server/src/providers/factory.js";
+import { createSttProvider } from "../apps/server/src/providers/factory.js";
 import type { LlmProvider } from "../apps/server/src/providers/llm.js";
+import { AnthropicLlmProvider } from "../apps/server/src/providers/llm-anthropic.js";
 import {
   extractGeminiText,
   type GeminiGenerateContentResponse,
   GeminiLlmProvider,
 } from "../apps/server/src/providers/llm-gemini.js";
-import { scrubLlmSecrets } from "../apps/server/src/providers/llm-http.js";
+import {
+  type FetchLike,
+  LlmModelNotFoundError,
+  scrubLlmSecrets,
+} from "../apps/server/src/providers/llm-http.js";
+import { OpenAiLlmProvider } from "../apps/server/src/providers/llm-openai.js";
+import { MockLlmProvider } from "../apps/server/src/providers/mock-llm.js";
 import type { SttSession } from "../apps/server/src/providers/stt.js";
 
 const SILENCE_CHUNK_BYTES = 3200; // 100 ms at 16 kHz mono PCM16LE
 const SILENCE_CHUNK_COUNT = 10; // 1 second total
+const ENV_CONFLICT_CHECK_KEYS = ["LLM_PROVIDER", "LLM_MODEL", "LLM_ENDPOINT"] as const;
 
 const TinyPingSchema = z.object({
   ok: z.boolean(),
@@ -29,7 +37,8 @@ const FAKE_DEBUG_TRANSCRIPT = [
   "[00:29] Speaker 2: Agreed, we're ready to wrap up.",
 ].join("\n");
 
-interface CapturedGeminiEnvelope {
+interface CapturedLlmResponse {
+  requestHostAndPath: string;
   httpStatus: number;
   payload: GeminiGenerateContentResponse | null;
 }
@@ -38,35 +47,76 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function createDebugGeminiProvider(
-  env: ServerEnv,
-  captured: CapturedGeminiEnvelope[],
-): LlmProvider {
-  return new GeminiLlmProvider({
-    apiKey: env.LLM_API_KEY,
-    model: env.LLM_MODEL,
-    endpoint: env.LLM_ENDPOINT,
-    fetchFn: async (input, init) => {
-      const response = await fetch(input, init);
-      let payload: GeminiGenerateContentResponse | null = null;
-      try {
-        payload = (await response.clone().json()) as GeminiGenerateContentResponse;
-      } catch {
-        payload = null;
-      }
-      captured.push({ httpStatus: response.status, payload });
-      return response;
-    },
-  });
+function formatSafeHostAndPath(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.host}${u.pathname}`;
+  } catch {
+    return "invalid-url";
+  }
 }
 
-function printGeminiDebugEnvelope(
+function createDebugLlmProvider(env: ServerEnv, captured: CapturedLlmResponse[]): LlmProvider {
+  const fetchWrapper: FetchLike = async (input, init) => {
+    const requestHostAndPath = formatSafeHostAndPath(String(input));
+    let response: Response;
+    try {
+      response = await fetch(input, init);
+    } catch (err) {
+      captured.push({ requestHostAndPath, httpStatus: 0, payload: null });
+      throw err;
+    }
+
+    let payload: GeminiGenerateContentResponse | null = null;
+    try {
+      payload = (await response.clone().json()) as GeminiGenerateContentResponse;
+    } catch {
+      payload = null;
+    }
+    captured.push({ requestHostAndPath, httpStatus: response.status, payload });
+    return response;
+  };
+
+  const config = {
+    apiKey: env.LLM_API_KEY,
+    model: env.LLM_MODEL,
+    endpoint: env.LLM_ENDPOINT || undefined,
+    fetchFn: fetchWrapper,
+  };
+
+  switch (env.LLM_PROVIDER) {
+    case "mock":
+      return new MockLlmProvider();
+    case "gemini":
+      return new GeminiLlmProvider(config);
+    case "openai":
+      return new OpenAiLlmProvider(config);
+    case "anthropic":
+      return new AnthropicLlmProvider(config);
+    case "azure-openai":
+      throw new Error('LLM provider "azure-openai" is not implemented yet.');
+  }
+}
+
+function printLlmDebugSummary(
   label: string,
-  entry: CapturedGeminiEnvelope | undefined,
+  env: ServerEnv,
+  entry: CapturedLlmResponse | undefined,
   options: { showPreviewText: boolean; jsonParseOk: boolean; zodParseOk: boolean },
 ): void {
+  console.log(
+    `[debug:${label}] resolved LLM_PROVIDER=${env.LLM_PROVIDER} LLM_MODEL=[${env.LLM_MODEL}] LLM_ENDPOINT_SET=${String(Boolean(env.LLM_ENDPOINT))}`,
+  );
   if (!entry) {
-    console.log(`[debug:${label}] No HTTP response captured.`);
+    console.log(`[debug:${label}] No HTTP call attempted.`);
+    return;
+  }
+
+  console.log(
+    `[debug:${label}] requestUrl=${entry.requestHostAndPath} httpStatus=${entry.httpStatus}`,
+  );
+
+  if (env.LLM_PROVIDER !== "gemini") {
     return;
   }
 
@@ -94,7 +144,7 @@ function printGeminiDebugEnvelope(
   const blockReason = data?.promptFeedback?.blockReason ?? "none";
 
   console.log(
-    `[debug:${label}] httpStatus=${entry.httpStatus} candidates=${candidates.length} finishReason=${firstCandidate?.finishReason ?? "none"} blockReason=${blockReason}`,
+    `[debug:${label}] candidates=${candidates.length} finishReason=${firstCandidate?.finishReason ?? "none"} blockReason=${blockReason}`,
   );
   console.log(
     `[debug:${label}] partsCount=${parts.length} partTypes=[${partTypes.join(", ")}] textEmpty=${String(visibleText.length === 0)} jsonParseOk=${String(options.jsonParseOk)} zodParseOk=${String(options.zodParseOk)}`,
@@ -107,8 +157,17 @@ function printGeminiDebugEnvelope(
   }
 }
 
+function formatLlmFailureLine(providerName: string, err: unknown): string {
+  const errorClass = err instanceof Error ? err.name || "Error" : "Error";
+  if (err instanceof LlmModelNotFoundError) {
+    return `LLM (${providerName}): FAIL (${errorClass}: ${err.message})`;
+  }
+  return `LLM (${providerName}): FAIL (${errorClass})`;
+}
+
 async function runCheck(): Promise<number> {
   const debug = process.argv.slice(2).includes("--debug");
+  const overriddenVars = findOverriddenEnvVars(ENV_CONFLICT_CHECK_KEYS);
 
   let env: ServerEnv;
   try {
@@ -123,6 +182,12 @@ async function runCheck(): Promise<number> {
     );
     console.error(`ENV FAIL: ${safeMsg}`);
     return 1;
+  }
+
+  if (debug && overriddenVars.length > 0) {
+    console.warn(
+      `[debug:env] Warning: process environment differs from .env (and takes precedence) for: ${overriddenVars.join(", ")}`,
+    );
   }
 
   let hasFailure = false;
@@ -174,14 +239,13 @@ async function runCheck(): Promise<number> {
   if (env.LLM_PROVIDER === "mock") {
     console.log("LLM (mock): mock (skipped)");
   } else {
-    const captured: CapturedGeminiEnvelope[] = [];
+    const captured: CapturedLlmResponse[] = [];
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30_000);
     try {
-      const llm =
-        debug && env.LLM_PROVIDER === "gemini"
-          ? createDebugGeminiProvider(env, captured)
-          : createLlmProvider(env);
+      const llm = debug
+        ? createDebugLlmProvider(env, captured)
+        : createDebugLlmProviderFallback(env);
 
       await llm.generateJson({
         system: 'Respond strictly with JSON {"ok": true}.',
@@ -191,24 +255,22 @@ async function runCheck(): Promise<number> {
       });
       console.log(`LLM (${env.LLM_PROVIDER}): OK`);
 
-      if (debug && env.LLM_PROVIDER === "gemini") {
-        const last = captured.at(-1);
-        printGeminiDebugEnvelope("ping", last, {
+      if (debug) {
+        printLlmDebugSummary("ping", env, captured.at(-1), {
           showPreviewText: true,
           jsonParseOk: true,
           zodParseOk: true,
         });
       }
     } catch (err) {
-      const errorClass = err instanceof Error ? err.name || "Error" : "Error";
-      console.log(`LLM (${env.LLM_PROVIDER}): FAIL (${errorClass})`);
+      console.log(formatLlmFailureLine(env.LLM_PROVIDER, err));
       hasFailure = true;
 
-      if (debug && env.LLM_PROVIDER === "gemini") {
+      if (debug) {
         const last = captured.at(-1);
         let jsonParseOk = false;
         let zodParseOk = false;
-        if (last?.payload) {
+        if (env.LLM_PROVIDER === "gemini" && last?.payload) {
           try {
             const raw = extractGeminiText(last.payload);
             const parsed = JSON.parse(raw);
@@ -218,7 +280,7 @@ async function runCheck(): Promise<number> {
             // Flags stay false
           }
         }
-        printGeminiDebugEnvelope("ping", last, {
+        printLlmDebugSummary("ping", env, last, {
           showPreviewText: true,
           jsonParseOk,
           zodParseOk,
@@ -231,14 +293,11 @@ async function runCheck(): Promise<number> {
 
     // In --debug mode, also verify the real notes prompt shape against a synthetic 6-line transcript.
     if (debug) {
-      const notesCaptured: CapturedGeminiEnvelope[] = [];
+      const notesCaptured: CapturedLlmResponse[] = [];
       const notesController = new AbortController();
       const notesTimer = setTimeout(() => notesController.abort(), 30_000);
       try {
-        const llm =
-          env.LLM_PROVIDER === "gemini"
-            ? createDebugGeminiProvider(env, notesCaptured)
-            : createLlmProvider(env);
+        const llm = createDebugLlmProvider(env, notesCaptured);
         const prompt = buildTranscriptPrompts(FAKE_DEBUG_TRANSCRIPT);
         const notes = await llm.generateJson({
           system: prompt.system,
@@ -250,37 +309,32 @@ async function runCheck(): Promise<number> {
         console.log(
           `[debug:notes] PASS decisions=${validated.decisions.length} actionItems=${validated.actionItems.length}`,
         );
-        if (env.LLM_PROVIDER === "gemini") {
-          printGeminiDebugEnvelope("notes", notesCaptured.at(-1), {
-            showPreviewText: false,
-            jsonParseOk: true,
-            zodParseOk: true,
-          });
-        }
+        printLlmDebugSummary("notes", env, notesCaptured.at(-1), {
+          showPreviewText: false,
+          jsonParseOk: true,
+          zodParseOk: true,
+        });
       } catch (err) {
-        const errorClass = err instanceof Error ? err.name || "Error" : "Error";
-        console.log(`[debug:notes] FAIL (${errorClass})`);
+        console.log(formatLlmFailureLine(env.LLM_PROVIDER, err));
         hasFailure = true;
-        if (env.LLM_PROVIDER === "gemini") {
-          const last = notesCaptured.at(-1);
-          let jsonParseOk = false;
-          let zodParseOk = false;
-          if (last?.payload) {
-            try {
-              const raw = extractGeminiText(last.payload);
-              const parsed = JSON.parse(raw);
-              jsonParseOk = true;
-              zodParseOk = NotesOutputSchema.safeParse(parsed).success;
-            } catch {
-              // Flags stay false
-            }
+        const last = notesCaptured.at(-1);
+        let jsonParseOk = false;
+        let zodParseOk = false;
+        if (env.LLM_PROVIDER === "gemini" && last?.payload) {
+          try {
+            const raw = extractGeminiText(last.payload);
+            const parsed = JSON.parse(raw);
+            jsonParseOk = true;
+            zodParseOk = NotesOutputSchema.safeParse(parsed).success;
+          } catch {
+            // Flags stay false
           }
-          printGeminiDebugEnvelope("notes", last, {
-            showPreviewText: false,
-            jsonParseOk,
-            zodParseOk,
-          });
         }
+        printLlmDebugSummary("notes", env, last, {
+          showPreviewText: false,
+          jsonParseOk,
+          zodParseOk,
+        });
       } finally {
         clearTimeout(notesTimer);
         notesController.abort();
@@ -289,6 +343,26 @@ async function runCheck(): Promise<number> {
   }
 
   return hasFailure ? 1 : 0;
+}
+
+function createDebugLlmProviderFallback(env: ServerEnv): LlmProvider {
+  const config = {
+    apiKey: env.LLM_API_KEY,
+    model: env.LLM_MODEL,
+    endpoint: env.LLM_ENDPOINT || undefined,
+  };
+  switch (env.LLM_PROVIDER) {
+    case "mock":
+      return new MockLlmProvider();
+    case "gemini":
+      return new GeminiLlmProvider(config);
+    case "openai":
+      return new OpenAiLlmProvider(config);
+    case "anthropic":
+      return new AnthropicLlmProvider(config);
+    case "azure-openai":
+      throw new Error('LLM provider "azure-openai" is not implemented yet.');
+  }
 }
 
 runCheck()
