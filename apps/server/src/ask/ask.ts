@@ -1,4 +1,6 @@
 import {
+  ASK_MOCK_PASSAGES_MESSAGE,
+  ASK_NOT_FOUND_MESSAGE,
   type AskResponse,
   type AskSource,
   formatTimestampMmSs,
@@ -19,7 +21,20 @@ import {
 } from "../providers/llm-http.js";
 import { ASK_STOPWORDS, buildAskPrompts } from "./prompts.js";
 
-export { ASK_STOPWORDS };
+export { ASK_MOCK_PASSAGES_MESSAGE, ASK_NOT_FOUND_MESSAGE, ASK_STOPWORDS };
+
+/**
+ * Resolves the canonical server-side assistant message text stored in saved chat history.
+ */
+export function resolveSavedAssistantContent(response: AskResponse): string {
+  if (!response.found) {
+    return ASK_NOT_FOUND_MESSAGE;
+  }
+  if (response.mode === "passages_only") {
+    return ASK_MOCK_PASSAGES_MESSAGE;
+  }
+  return response.answer ?? ASK_NOT_FOUND_MESSAGE;
+}
 
 export const ASK_MAX_TOKENS = 12;
 export const MAX_ASK_PASSAGE_CHARS = 8_000;

@@ -3,7 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   type ActionItemRecord,
+  type AskMode,
+  AskModeSchema,
+  type AskSource,
+  type ChatMessage,
+  ChatRoleSchema,
   type DecisionRecord,
+  formatTimestampMmSs,
   type Meeting,
   type MeetingDetail,
   type MeetingSegment,
@@ -271,6 +277,16 @@ export interface StaleRecoveryResult {
   notesPendingIds: string[];
 }
 
+export interface SaveChatPairInput {
+  meetingId: string | null;
+  question: string;
+  assistantContent: string;
+  mode: AskMode;
+  found: boolean;
+  sources: ReadonlyArray<{ meetingId: string; sourceId: string; idx: number }>;
+  createdAt?: string;
+}
+
 export interface MeetingRepository {
   createMeeting(input: CreateMeetingInput): Meeting;
   getMeeting(id: string): MeetingDetail | null;
@@ -288,6 +304,9 @@ export interface MeetingRepository {
   createShareToken(meetingId: string): string | null;
   revokeShareToken(meetingId: string): boolean;
   getMeetingByShareToken(token: string): SharedMeetingView | null;
+  saveChatPair(input: SaveChatPairInput): boolean;
+  listChatHistory(meetingId?: string): ChatMessage[] | null;
+  clearChatHistory(meetingId?: string): boolean | null;
   hardDeleteMeeting(meetingId: string): Promise<boolean>;
 }
 
@@ -434,6 +453,143 @@ export function createMeetingRepository(
 
   const stmtDeleteMeeting = db.prepare(`
     DELETE FROM meetings WHERE id = ?
+  `);
+
+  const stmtCheckSourceSegmentExists = db.prepare(`
+    SELECT 1 AS ok
+    FROM segments s
+    JOIN meetings m ON m.id = s.meeting_id
+    WHERE s.meeting_id = ? AND s.idx = ? AND m.is_demo = 0
+    LIMIT 1
+  `);
+
+  const stmtInsertChatMessage = db.prepare(`
+    INSERT INTO chat_messages (
+      id, pair_id, meeting_id, role, content, mode, found, created_at
+    ) VALUES (
+      @id, @pair_id, @meeting_id, @role, @content, @mode, @found, @created_at
+    )
+  `);
+
+  const stmtInsertChatSource = db.prepare(`
+    INSERT INTO chat_message_sources (message_id, meeting_id, source_id, idx)
+    VALUES (?, ?, ?, ?)
+  `);
+
+  const stmtCountMeetingChatMessages = db.prepare(`
+    SELECT COUNT(*) AS cnt FROM chat_messages WHERE meeting_id = ?
+  `);
+
+  const stmtCountGlobalChatMessages = db.prepare(`
+    SELECT COUNT(*) AS cnt FROM chat_messages WHERE meeting_id IS NULL
+  `);
+
+  const stmtOldestMeetingPairIds = db.prepare(`
+    SELECT pair_id
+    FROM chat_messages
+    WHERE meeting_id = ?
+    GROUP BY pair_id
+    ORDER BY MIN(created_at) ASC, MIN(rowid) ASC
+    LIMIT ?
+  `);
+
+  const stmtOldestGlobalPairIds = db.prepare(`
+    SELECT pair_id
+    FROM chat_messages
+    WHERE meeting_id IS NULL
+    GROUP BY pair_id
+    ORDER BY MIN(created_at) ASC, MIN(rowid) ASC
+    LIMIT ?
+  `);
+
+  const stmtDeleteChatByPairId = db.prepare(`
+    DELETE FROM chat_messages WHERE pair_id = ?
+  `);
+
+  const stmtDeleteChatPairsCitingMeeting = db.prepare(`
+    DELETE FROM chat_messages
+    WHERE pair_id IN (
+      SELECT DISTINCT cm.pair_id
+      FROM chat_messages cm
+      JOIN chat_message_sources cms ON cms.message_id = cm.id
+      WHERE cms.meeting_id = ?
+    )
+  `);
+
+  const stmtDeleteMeetingChatThread = db.prepare(`
+    DELETE FROM chat_messages WHERE meeting_id = ?
+  `);
+
+  const stmtDeleteGlobalChatThread = db.prepare(`
+    DELETE FROM chat_messages WHERE meeting_id IS NULL
+  `);
+
+  const stmtGetMeetingChatJoined = db.prepare(`
+    WITH recent AS (
+      SELECT id, pair_id, meeting_id, role, content, mode, found, created_at, rowid AS sort_rowid
+      FROM chat_messages
+      WHERE meeting_id = ?
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 100
+    )
+    SELECT
+      r.id AS msg_id,
+      r.pair_id AS pair_id,
+      r.meeting_id AS thread_meeting_id,
+      r.role AS role,
+      r.content AS content,
+      r.mode AS mode,
+      r.found AS found,
+      r.created_at AS created_at,
+      r.sort_rowid AS sort_rowid,
+      src.rowid AS src_rowid,
+      src.source_id AS source_id,
+      src.meeting_id AS src_meeting_id,
+      src.idx AS src_idx,
+      sm.title AS src_meeting_title,
+      seg.start_ms AS src_start_ms,
+      COALESCE(sn.display_name, seg.speaker) AS src_display_speaker,
+      seg.text AS src_seg_text
+    FROM recent r
+    LEFT JOIN chat_message_sources src ON src.message_id = r.id
+    LEFT JOIN meetings sm ON sm.id = src.meeting_id AND sm.is_demo = 0
+    LEFT JOIN segments seg ON seg.meeting_id = sm.id AND seg.idx = src.idx
+    LEFT JOIN speaker_names sn ON sn.meeting_id = sm.id AND sn.speaker = seg.speaker
+    ORDER BY r.created_at ASC, r.sort_rowid ASC, src.rowid ASC
+  `);
+
+  const stmtGetGlobalChatJoined = db.prepare(`
+    WITH recent AS (
+      SELECT id, pair_id, meeting_id, role, content, mode, found, created_at, rowid AS sort_rowid
+      FROM chat_messages
+      WHERE meeting_id IS NULL
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 100
+    )
+    SELECT
+      r.id AS msg_id,
+      r.pair_id AS pair_id,
+      r.meeting_id AS thread_meeting_id,
+      r.role AS role,
+      r.content AS content,
+      r.mode AS mode,
+      r.found AS found,
+      r.created_at AS created_at,
+      r.sort_rowid AS sort_rowid,
+      src.rowid AS src_rowid,
+      src.source_id AS source_id,
+      src.meeting_id AS src_meeting_id,
+      src.idx AS src_idx,
+      sm.title AS src_meeting_title,
+      seg.start_ms AS src_start_ms,
+      COALESCE(sn.display_name, seg.speaker) AS src_display_speaker,
+      seg.text AS src_seg_text
+    FROM recent r
+    LEFT JOIN chat_message_sources src ON src.message_id = r.id
+    LEFT JOIN meetings sm ON sm.id = src.meeting_id AND sm.is_demo = 0
+    LEFT JOIN segments seg ON seg.meeting_id = sm.id AND seg.idx = src.idx
+    LEFT JOIN speaker_names sn ON sn.meeting_id = sm.id AND sn.speaker = seg.speaker
+    ORDER BY r.created_at ASC, r.sort_rowid ASC, src.rowid ASC
   `);
 
   const stmtSetStatus = db.prepare(`
@@ -858,6 +1014,168 @@ export function createMeetingRepository(
       };
     },
 
+    saveChatPair(input: SaveChatPairInput): boolean {
+      const tx = db.transaction((): boolean => {
+        if (input.meetingId !== null) {
+          const meeting = stmtGetMeetingById.get(input.meetingId) as RawMeetingRow | undefined;
+          if (!meeting || meeting.is_demo === 1) {
+            return false;
+          }
+        }
+
+        for (const src of input.sources) {
+          const exists = stmtCheckSourceSegmentExists.get(src.meetingId, src.idx) as
+            { ok: number } | undefined;
+          if (!exists) {
+            return false;
+          }
+        }
+
+        const pairId = crypto.randomUUID();
+        const userId = crypto.randomUUID();
+        const assistantId = crypto.randomUUID();
+        const baseDate = input.createdAt ? new Date(input.createdAt) : new Date();
+        const userCreatedAt = baseDate.toISOString();
+        const assistantCreatedAt = new Date(baseDate.getTime() + 1).toISOString();
+
+        stmtInsertChatMessage.run({
+          id: userId,
+          pair_id: pairId,
+          meeting_id: input.meetingId,
+          role: "user",
+          content: input.question,
+          mode: null,
+          found: null,
+          created_at: userCreatedAt,
+        });
+
+        stmtInsertChatMessage.run({
+          id: assistantId,
+          pair_id: pairId,
+          meeting_id: input.meetingId,
+          role: "assistant",
+          content: input.assistantContent,
+          mode: input.mode,
+          found: input.found ? 1 : 0,
+          created_at: assistantCreatedAt,
+        });
+
+        for (const src of input.sources) {
+          stmtInsertChatSource.run(assistantId, src.meetingId, src.sourceId, src.idx);
+        }
+
+        const countRow = (
+          input.meetingId !== null
+            ? stmtCountMeetingChatMessages.get(input.meetingId)
+            : stmtCountGlobalChatMessages.get()
+        ) as { cnt: number };
+
+        if (countRow.cnt > 200) {
+          const excessPairs = Math.ceil((countRow.cnt - 200) / 2);
+          const pairRows = (
+            input.meetingId !== null
+              ? stmtOldestMeetingPairIds.all(input.meetingId, excessPairs)
+              : stmtOldestGlobalPairIds.all(excessPairs)
+          ) as Array<{ pair_id: string }>;
+
+          for (const row of pairRows) {
+            stmtDeleteChatByPairId.run(row.pair_id);
+          }
+        }
+
+        return true;
+      });
+
+      return tx();
+    },
+
+    listChatHistory(meetingId?: string): ChatMessage[] | null {
+      if (meetingId !== undefined) {
+        const meeting = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!meeting) {
+          return null;
+        }
+      }
+
+      const rows = (
+        meetingId !== undefined
+          ? stmtGetMeetingChatJoined.all(meetingId)
+          : stmtGetGlobalChatJoined.all()
+      ) as Array<{
+        msg_id: string;
+        pair_id: string;
+        thread_meeting_id: string | null;
+        role: string;
+        content: string;
+        mode: string | null;
+        found: number | null;
+        created_at: string;
+        source_id: string | null;
+        src_meeting_id: string | null;
+        src_idx: number | null;
+        src_meeting_title: string | null;
+        src_start_ms: number | null;
+        src_display_speaker: string | null;
+        src_seg_text: string | null;
+      }>;
+
+      const byId = new Map<string, ChatMessage>();
+      for (const row of rows) {
+        let message = byId.get(row.msg_id);
+        if (!message) {
+          message = {
+            id: row.msg_id,
+            pairId: row.pair_id,
+            meetingId: row.thread_meeting_id,
+            role: ChatRoleSchema.parse(row.role),
+            content: row.content,
+            mode: row.mode !== null ? AskModeSchema.parse(row.mode) : null,
+            found: row.found === null ? null : row.found === 1,
+            createdAt: row.created_at,
+            sources: [],
+          };
+          byId.set(row.msg_id, message);
+        }
+
+        if (
+          row.source_id !== null &&
+          row.src_meeting_id !== null &&
+          row.src_idx !== null &&
+          row.src_meeting_title !== null &&
+          row.src_start_ms !== null &&
+          row.src_display_speaker !== null &&
+          row.src_seg_text !== null
+        ) {
+          const source: AskSource = {
+            sourceId: row.source_id,
+            meetingId: row.src_meeting_id,
+            meetingTitle: row.src_meeting_title,
+            idx: row.src_idx,
+            startMs: row.src_start_ms,
+            speaker: row.src_display_speaker,
+            text: `[${formatTimestampMmSs(row.src_start_ms)}] ${row.src_display_speaker}: ${row.src_seg_text}`,
+          };
+          message.sources.push(source);
+        }
+      }
+
+      return Array.from(byId.values());
+    },
+
+    clearChatHistory(meetingId?: string): boolean | null {
+      if (meetingId !== undefined) {
+        const meeting = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!meeting) {
+          return null;
+        }
+        stmtDeleteMeetingChatThread.run(meetingId);
+        return true;
+      }
+
+      stmtDeleteGlobalChatThread.run();
+      return true;
+    },
+
     async hardDeleteMeeting(meetingId: string): Promise<boolean> {
       const tx = db.transaction((): { deleted: boolean; audioPath: string | null } => {
         const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
@@ -865,9 +1183,11 @@ export function createMeetingRepository(
           return { deleted: false, audioPath: null };
         }
 
+        // Delete any chat pair (in per-meeting OR global threads) citing this meeting so no quoted question/answer survives.
+        stmtDeleteChatPairsCitingMeeting.run(meetingId);
         // Delete FTS5 rows explicitly (FTS5 virtual tables do not support ON DELETE CASCADE).
         stmtDeleteFtsByMeeting.run(meetingId);
-        // Clear share token and remove meeting row (cascades to segments, decisions, action_items, highlights, speaker_names).
+        // Clear share token and remove meeting row (cascades to segments, decisions, action_items, highlights, speaker_names, chat_messages).
         stmtSetShareToken.run(null, meetingId);
         stmtDeleteMeeting.run(meetingId);
 

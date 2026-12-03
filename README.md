@@ -8,12 +8,12 @@ Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 
 ## Implemented Features
 
-- **Consent-gated capture (`/record`):** Source-specific consent confirmation required before `getUserMedia` (Microphone), `getDisplayMedia` (Browser tab), or mixed (`Mic + Tab` via Web Audio `AudioWorklet` -> 16 kHz mono PCM16LE).
+- **Landing page (`/`), Dashboard (`/dashboard`) & Consent-gated capture (`/record`):** Static offline-safe landing page at `/`, organized `/dashboard` workspace (`Recordings`, `Ask your meetings`, `How to use`), and source-specific consent confirmation required before `getUserMedia` (Microphone), `getDisplayMedia` (Browser tab), or mixed (`Mic + Tab` via Web Audio `AudioWorklet` -> 16 kHz mono PCM16LE).
 - **Persistent recording indicators:** Live status pill, elapsed timer, browser tab title change (`● Recording — Vinxa Live`), and automatic cleanup on empty aborted setups.
 - **Live speaker-labeled transcription & resilient WS reconnect:** Stream partials and timestamped finals (`[mm:ss] Speaker N: ...`) over WebSocket (`/ws/meetings/:id/stream`) with up to 30 s local buffering and 5 backoff reconnect attempts.
 - **Demo Mode fallback & database seed:** Clearly labeled **Demo mode (simulated conversation, no microphone)** on `/record` and idempotent `npm run seed` (`3` sample meetings including mixed Hindi/English) using local mocks cleanly without calling external APIs.
 - **Background AI notes (`NotesJobManager`):** Immediate stop -> SQLite persistence -> non-blocking structured notes (`title`, `summary`, `decisions`, `actionItems` with transcript-verified owners) with Zod validation, 1 retry, and non-destructive regeneration.
-- **Library, full-text search, Ask Q&A, rename & exports:** SQLite FTS5 keyword search with highlighted snippets (including Devanagari/Hindi), grounded **Ask your meetings** Q&A (`POST /api/ask`, single-meeting or cross-meeting keyword retrieval with cited `[mm:ss] Speaker` sources, mock `passages_only` fallback, rate-limited at 10 req/min), inline meeting title editing, safe per-meeting speaker renaming/resetting, and neutralized `.md` + static-OFL Unicode `.pdf` exports (`Noto Sans` + `Noto Sans Devanagari`).
+- **Library, full-text search, Ask Q&A with saved chat history, rename & exports:** SQLite FTS5 keyword search with highlighted snippets (including Devanagari/Hindi), grounded **Ask your meetings** Q&A (`POST /api/ask`, single-meeting or cross-meeting keyword retrieval with cited `[mm:ss] Speaker` sources, persisted per-thread history via `GET/DELETE /api/chat` with live source re-hydration and 200-message pair pruning, mock `passages_only` fallback, rate-limited at 10 req/min), inline meeting title editing, safe per-meeting speaker renaming/resetting, and neutralized `.md` + static-OFL Unicode `.pdf` exports (`Noto Sans` + `Noto Sans Devanagari`).
 - **Revocable sharing & verified hard delete:** 256-bit base64url `/shared/[token]` SSR read-only view, instant revocation, and transactional deletion across tables, FTS index, `secure_delete`, and WAL truncation.
 
 ---
@@ -63,7 +63,7 @@ By default, `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` require zero API keys.
    ```bash
    npm run dev
    ```
-5. Open `http://localhost:3000` in Chrome or Edge. Wait for `Server connected` and the `Mock providers` badge, then click **Start recording**.
+5. Open `http://localhost:3000` (static landing page) and click **Open dashboard** (`http://localhost:3000/dashboard`) in Chrome or Edge. Wait for `Server connected` and the `Mock providers` badge on `/dashboard`, then click **Start recording**.
 
 ---
 

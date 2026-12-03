@@ -324,6 +324,10 @@ export const ApiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
+export const ASK_NOT_FOUND_MESSAGE = "I couldn't find that in your saved meetings.";
+export const ASK_MOCK_PASSAGES_MESSAGE =
+  "Mock mode: showing matching passages only (no AI answer).";
+
 export const AskRequestBodySchema = z
   .object({
     question: z
@@ -336,6 +340,7 @@ export const AskRequestBodySchema = z
           .max(500, "Question must be 3 to 500 characters"),
       ),
     meetingId: z.string().trim().min(1, "meetingId cannot be empty").optional(),
+    save: z.boolean().optional().default(false),
   })
   .strict();
 export type AskRequestBody = z.infer<typeof AskRequestBodySchema>;
@@ -368,3 +373,29 @@ export const LlmAskOutputSchema = z.object({
   citedSourceIds: z.array(z.string().min(1)).max(8),
 });
 export type LlmAskOutput = z.infer<typeof LlmAskOutputSchema>;
+
+export const ChatRoleSchema = z.enum(["user", "assistant"]);
+export type ChatRole = z.infer<typeof ChatRoleSchema>;
+
+export const ChatQuerySchema = z.object({
+  meetingId: z.string().trim().min(1, "meetingId cannot be empty").optional(),
+});
+export type ChatQuery = z.infer<typeof ChatQuerySchema>;
+
+export const ChatMessageSchema = z.object({
+  id: z.string().min(1),
+  pairId: z.string().min(1),
+  meetingId: z.string().nullable(),
+  role: ChatRoleSchema,
+  content: z.string(),
+  mode: AskModeSchema.nullable(),
+  found: z.boolean().nullable(),
+  createdAt: z.string().min(1),
+  sources: z.array(AskSourceSchema),
+});
+export type ChatMessage = z.infer<typeof ChatMessageSchema>;
+
+export const ChatHistoryResponseSchema = z.object({
+  messages: z.array(ChatMessageSchema),
+});
+export type ChatHistoryResponse = z.infer<typeof ChatHistoryResponseSchema>;

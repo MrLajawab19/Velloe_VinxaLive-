@@ -19,7 +19,7 @@ export default function GlobalNotFoundPage() {
           The page you requested does not exist or may have moved.
         </p>
         <Link
-          href="/"
+          href="/dashboard"
           className="mt-6 inline-flex rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
         >
           Back to meetings

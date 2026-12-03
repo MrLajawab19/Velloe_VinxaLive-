@@ -1,4 +1,4 @@
-import { AskRequestBodySchema } from "@vinxa/shared";
+import { AskRequestBodySchema, ChatQuerySchema } from "@vinxa/shared";
 import type { FastifyInstance } from "fastify";
 import type { ZodError } from "zod";
 import {
@@ -7,6 +7,7 @@ import {
   ASK_RATE_LIMIT_MAX_REQUESTS,
   ASK_RATE_LIMIT_WINDOW_MS,
   AskRateLimiter,
+  resolveSavedAssistantContent,
 } from "../ask/ask.js";
 import type { MeetingRepository } from "../db/repository.js";
 import type { LlmProvider } from "../providers/llm.js";
@@ -50,7 +51,7 @@ export function registerAskRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
     }
 
-    const { question, meetingId } = parsed.data;
+    const { question, meetingId, save } = parsed.data;
     const scope: "single" | "all" = meetingId ? "single" : "all";
 
     if (meetingId !== undefined) {
@@ -97,6 +98,21 @@ export function registerAskRoutes(
         attemptTimeoutMs: options.attemptTimeoutMs ?? ASK_ATTEMPT_TIMEOUT_MS,
       });
 
+      if (save) {
+        repo.saveChatPair({
+          meetingId: meetingId ?? null,
+          question,
+          assistantContent: resolveSavedAssistantContent(result.response),
+          mode: result.response.mode,
+          found: result.response.found,
+          sources: result.response.sources.map((s) => ({
+            meetingId: s.meetingId,
+            sourceId: s.sourceId,
+            idx: s.idx,
+          })),
+        });
+      }
+
       request.log.info(
         {
           scope,
@@ -142,5 +158,33 @@ export function registerAskRoutes(
       }
       return sendApiError(reply, 500, "ask_failed", "Could not generate an answer.");
     }
+  });
+
+  app.get("/api/chat", async (request, reply) => {
+    const parsed = ChatQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    const messages = repo.listChatHistory(parsed.data.meetingId);
+    if (messages === null) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+
+    return { messages };
+  });
+
+  app.delete("/api/chat", async (request, reply) => {
+    const parsed = ChatQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    const cleared = repo.clearChatHistory(parsed.data.meetingId);
+    if (cleared === null) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+
+    return reply.code(204).send();
   });
 }

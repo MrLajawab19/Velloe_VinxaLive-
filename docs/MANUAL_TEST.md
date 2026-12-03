@@ -1,4 +1,4 @@
-# Manual Test Checklist (Phases 2–7a)
+# Manual Test Checklist (Phases 2–9a)
 
 Run the app locally (`npm run dev`, or with real providers configured in `.env` after `npm run check:providers`):
 
@@ -7,7 +7,7 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
 ## Phase 2 & Core Capture
 
 1. **[Needs human check] Consent blocks capture:**
-   - Open `http://localhost:3000`, click **Start recording**.
+   - Open `http://localhost:3000`, click **Open dashboard** (or **Start recording**).
    - Confirm the browser does **not** prompt for microphone or screen/tab access before clicking **"I understand and everyone present has agreed"**.
    - Select **Microphone**, **Browser tab**, and **Both** in turn and confirm the consent statement updates per source (mentioning shared browser tab audio and other participants' voices for Tab/Both).
 2. **[Needs human check] Microphone only (`mic`):**
@@ -92,8 +92,8 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
     - Select **Demo mode (simulated conversation, no microphone)**; verify confirmation text clearly states nothing is recorded and conversation is simulated.
     - Confirm clicking **Start simulated demo** does **not** trigger microphone or screen/tab permission prompts, displays the persistent `Demo (simulated), not your voice` banner and `Simulated` source badge, streams mock utterances, and navigates cleanly on Stop.
     - Confirm Demo meetings render `Demo (simulated)` and `Source: Simulated` (never `"Microphone"`) on `/`, `/meetings/[id]`, `/shared/<token>`, `.md`, and `.pdf`.
-22. **[Needs human check] Health gate on `/record` & provider badge on `/`:**
-    - On `/`, verify header pill shows `Mock providers` (or `Live: <stt> + <llm>`) with tooltip and no secret/model/endpoint leakage.
+22. **[Needs human check] Health gate on `/record` & provider badge on `/dashboard`:**
+    - On `/dashboard`, verify header pill shows `Mock providers` (or `Live: <stt> + <llm>`) with tooltip and no secret/model/endpoint leakage.
     - Stop the backend server while on `/record`: verify `"Cannot reach the server"` appears with **Retry**, **Start** is disabled, and restarting the backend re-enables **Start** automatically within 5 seconds (or immediately on **Retry**).
 23. **[Needs human check] Inline title edit & speaker rename:**
     - On `/meetings/[id]`, click **Edit title**, edit text (`Enter` saves, `Escape` cancels), reload page, and confirm title persists and FTS search matches the new title.
@@ -105,11 +105,26 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
 
 ## Phase 7a: Ask Your Meetings (`POST /api/ask`)
 
-25. **[Needs human check] Cross-meeting Ask on `/` (Mock vs Live LLM):**
-    - On `/`, enter a 2-character question in **Ask your meetings** -> verify Submit stays disabled and `"Enter at least 3 characters"` hint appears.
+25. **[Needs human check] Cross-meeting Ask on `/dashboard` (Mock vs Live LLM):**
+    - On `/dashboard`, enter a 2-character question in **Ask your meetings** -> verify Submit stays disabled and `"Enter at least 3 characters"` hint appears.
     - Ask a matching question under Mock providers -> verify the `"Mock mode: showing matching passages only (no AI answer)"` banner and cited source cards appear with links to `/meetings/<id>#seg-N`.
     - Ask a matching question with real LLM keys configured -> verify a plain-text answer appears with `"AI-generated from your transcripts. Check the cited sources."` and cited sources; ask an unrelated nonsense question (`xylophone quantum penguin`) and verify `"I couldn't find that in your saved meetings."`.
     - Rapidly submit twice cleanly -> confirm earlier request does not overwrite newer answer, and hitting submit while loading dims the previous answer cleanly.
 26. **[Needs human check] Single-meeting Ask & `#seg-N` deep links:**
     - Click a cited source link from Ask -> verify navigation to `/meetings/<id>#seg-N` scrolls to and briefly highlights the matching transcript segment (instant scroll when Reduced Motion is enabled).
     - Open a **Demo (simulated)** meeting detail page and a `/shared/<token>` read-only page -> confirm the **Ask** panel is absent on both.
+
+## Phase 9a: Landing Page (`/`), Dashboard (`/dashboard`), & Saved Chat History
+
+27. **[Needs human check] Static landing page (`/`) at `375px`, `768px`, and desktop:**
+    - Stop the backend server and visit `http://localhost:3000/`: confirm it renders immediately with zero errors and no failed API requests in DevTools Network tab.
+    - Check viewports `375px`, `768px`, and desktop: confirm zero horizontal scroll, readable WCAG contrast, mobile `Menu` toggle works, **Coming next** items show **Not available yet** badges, and footer links stay within `/dashboard`, `/record`, and `#...` sections.
+    - Click top-nav anchor links via keyboard and confirm focus moves cleanly to each section heading (`prefers-reduced-motion` disables smooth scroll and waveform pulse).
+28. **[Needs human check] Dashboard (`/dashboard`) layout & navigation:**
+    - Confirm header shows `Logo`, provider badge, connection status, and **Start recording**.
+    - Verify section tabs/anchors jump cleanly to **Recordings**, **Ask meetings**, and **How to use** on both `375px` mobile and desktop.
+29. **[Needs human check] Chat save, reload persistence, clear chat & cited-meeting delete cascade:**
+    - Ask a question on `/dashboard` (`save: true`), reload the page (`F5`), and confirm the saved Q&A pair + sources reappear from `GET /api/chat`.
+    - Repeat inside `/meetings/<id>` and verify single-meeting chat stays separate from `/dashboard` global chat.
+    - Click **Clear chat**, confirm dialog specifies which thread is deleted, and confirm reload shows an empty thread.
+    - Ask a global question on `/dashboard` that cites Meeting A, then permanently delete Meeting A -> verify the global chat pair referencing Meeting A is also gone after reload.

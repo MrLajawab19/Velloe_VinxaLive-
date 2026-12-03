@@ -614,7 +614,7 @@ export default function RecordPage() {
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
-          href="/"
+          href="/dashboard"
           className="text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
         >
           &larr; Back to meetings

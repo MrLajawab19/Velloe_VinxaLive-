@@ -65,8 +65,8 @@ flowchart TD
 |      |    <-- receives TRANSCRIPT TEXT only (nonce-delimited)         |
 |      |    (or in-process MockLlmProvider when mock or isDemo=true)    |
 |      v                                                                |
-|  - REST API: /api/meetings, /api/search, /api/ask, /export.md, /export.pdf,|
-|              /regenerate, /share, DELETE hard-delete, /api/health     |
+  - REST API: /api/meetings, /api/search, /api/ask, /api/chat, /export.md,
+              /export.pdf, /regenerate, /share, DELETE hard-delete, /api/health
 +------------------------------+----------------------------------------+
                                |
           +--------------------+--------------------+
@@ -87,14 +87,14 @@ flowchart TD
 
 ## 2. Components
 
-- **`apps/web` (Next.js 16 App Router, React 19, Tailwind CSS v4):** Home library + FTS5 search (`/`), capture + Demo Mode setup (`/record`), meeting detail with title edit, speaker rename, regeneration, export, sharing, and delete (`/meetings/[id]`), dynamic read-only SSR share viewer (`/shared/[token]`), error/404 boundaries, and browser `AudioWorklet` resampler (`public/audio-processor.js`).
-- **`apps/server` (Fastify + `@fastify/websocket` + `better-sqlite3` + `pdfkit`):** REST endpoints (including `POST /api/ask` keyword retrieval + grounded Q&A), WebSocket streaming gateway, `ResilientSttSession`, per-meeting provider resolution (`resolveProviders`), `NotesJobManager`, SQLite repository + FTS5 indexer, Unicode PDF generator (bundled OFL static Noto Sans & Noto Sans Devanagari fonts), and deterministic seeder.
+- **`apps/web` (Next.js 16 App Router, React 19, Tailwind CSS v4):** Static offline landing page (`/`), organized app dashboard with library, FTS5 search, Ask chat history, and help guide (`/dashboard`), capture + Demo Mode setup (`/record`), meeting detail with title edit, speaker rename, per-meeting Ask history, regeneration, export, sharing, and delete (`/meetings/[id]`), dynamic read-only SSR share viewer (`/shared/[token]`), error/404 boundaries, inline `Logo` + `icon.svg`, and browser `AudioWorklet` resampler (`public/audio-processor.js`).
+- **`apps/server` (Fastify + `@fastify/websocket` + `better-sqlite3` + `pdfkit`):** REST endpoints (including `POST /api/ask` and `GET/DELETE /api/chat` saved Q&A history), WebSocket streaming gateway, `ResilientSttSession`, per-meeting provider resolution (`resolveProviders`), `NotesJobManager`, SQLite repository + FTS5 indexer, Unicode PDF generator (bundled OFL static Noto Sans & Noto Sans Devanagari fonts), and deterministic seeder.
 - **`packages/shared` (`@vinxa/shared`):** Zod validation schemas for REST payloads, WebSocket messages, `NotesOutput`, `HealthResponse`, latency percentile utilities, single-line sanitization, and neutralized Markdown builder.
 - **`scripts/`:** CLI test tools (`simulate-stream.ts` with `--demo`, `check-providers.ts`, `measure-latency.ts`, `seed.ts`, `generate-sample-wav.ts`).
 
 ---
 
-## 3. Data Model (SQLite, Migrations `v1`–`v3`)
+## 3. Data Model (SQLite, Migrations `v1`–`v4`)
 
 Connections run with `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, and `PRAGMA journal_mode = WAL`.
 
@@ -104,6 +104,7 @@ Connections run with `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, an
 - `action_items`: `id` (PK), `meeting_id` (FK cascade), `text`, `owner`, `due`.
 - `speaker_names`: `(meeting_id, speaker)` composite PK, `display_name` (validated `/^Speaker \d+$/` key, trimmed 1–50 chars, duplicate-checked).
 - `highlights`: `(id, meeting_id, at_ms, label)` schema table created in `v1` (stretch feature; UI/persistence not implemented).
+- `chat_messages` & `chat_message_sources` (`v4`): Stores saved Ask user questions and server-formatted assistant responses grouped by `pair_id` (`meeting_id NULL` for global `/dashboard` chat or referencing `meetings(id) ON DELETE CASCADE`), capped at 200 messages per thread with oldest-pair pruning. `chat_message_sources` stores only `(message_id, meeting_id, source_id, idx)` references (never transcript text copies); `GET /api/chat` re-hydrates source text and display names via one joined SQL query, skipping missing segments. `hardDeleteMeeting` deletes every `pair_id` whose sources cite the deleted meeting across both per-meeting and global threads inside the same transaction + WAL truncate.
 - `search_idx`: FTS5 virtual table over `meeting_id` (unindexed), `title`, `summary`, `segments_text`, `decisions_text`, `action_items_text`.
 
 ---
