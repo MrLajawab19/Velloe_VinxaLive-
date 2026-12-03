@@ -107,7 +107,9 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const argPath = process.argv[2];
+  const rawArgs = process.argv.slice(2);
+  const isDemo = rawArgs.includes("--demo");
+  const argPath = rawArgs.find((arg) => !arg.startsWith("--"));
   const wavPath = argPath
     ? path.isAbsolute(argPath)
       ? argPath
@@ -122,12 +124,19 @@ async function main(): Promise<void> {
   const pcmData = parsePcm16Mono16kWav(wavBytes);
   const baseUrl = getServerBaseUrl();
 
-  console.log(`Loaded ${wavPath} (${pcmData.byteLength} PCM bytes, 16 kHz mono PCM16LE)`);
+  console.log(
+    `Loaded ${wavPath} (${pcmData.byteLength} PCM bytes, 16 kHz mono PCM16LE${isDemo ? ", demo=true" : ""})`,
+  );
 
   const createRes = await fetch(`${baseUrl}/api/meetings`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ consent: true, source: "mic", language: "en" }),
+    body: JSON.stringify({
+      consent: true,
+      source: "mic",
+      language: "en",
+      ...(isDemo ? { demo: true } : {}),
+    }),
   });
 
   if (!createRes.ok) {
@@ -269,7 +278,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `SIM PASS: meeting=${detail.id} status=${detail.status} segments=${detail.segments.length} speakers=${Array.from(speakers).join(", ")}`,
+    `SIM PASS: meeting=${detail.id} demo=${String(detail.isDemo)} status=${detail.status} segments=${detail.segments.length} speakers=${Array.from(speakers).join(", ")}`,
   );
   console.log(`Title: ${detail.title}`);
   console.log(`Summary: ${detail.summary}`);

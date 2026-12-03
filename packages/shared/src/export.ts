@@ -79,6 +79,33 @@ export function formatSourceLabel(source: MeetingSource): string {
 }
 
 /**
+ * Formats a meeting source honestly for UI, exports, and shared views, returning
+ * "Simulated" for demo meetings regardless of internal source enum.
+ */
+export function formatMeetingSourceDisplay(source: MeetingSource, isDemo = false): string {
+  if (isDemo) {
+    return "Simulated";
+  }
+  return formatSourceLabel(source);
+}
+
+/**
+ * Resolves a speaker's custom display name safely from a speakerNames map.
+ */
+export function resolveSpeakerDisplayName(
+  speakerNames: Record<string, string>,
+  speakerKey: string,
+): string {
+  if (Object.prototype.hasOwnProperty.call(speakerNames, speakerKey)) {
+    const mapped = speakerNames[speakerKey];
+    if (mapped) {
+      return mapped;
+    }
+  }
+  return speakerKey;
+}
+
+/**
  * Collapses newlines, tabs, and ASCII control characters into single spaces so untrusted
  * user text remains strictly single-line.
  */
@@ -237,10 +264,11 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
   const safeTitle = neutralizeMarkdownText(meeting.title) || "Untitled meeting";
   const dateDisplay = collapseSingleLine(meeting.startedAt);
   const durationDisplay = formatDurationHuman(meeting.durationMs);
-  const sourceDisplay = formatSourceLabel(meeting.source);
+  const sourceDisplay = formatMeetingSourceDisplay(meeting.source, meeting.isDemo);
   const languageDisplay = collapseSingleLine(meeting.language) || "unknown";
 
   const lines: string[] = [
+    ...(meeting.isDemo ? ["Demo recording (simulated conversation)", ""] : []),
     `# ${safeTitle}`,
     "",
     `- **Date:** ${neutralizeMarkdownText(dateDisplay)}`,
@@ -282,7 +310,10 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
   } else {
     for (const item of meeting.actionItems) {
       const text = neutralizeMarkdownText(item.text);
-      const owner = item.owner ? neutralizeMarkdownText(item.owner) : "Unassigned";
+      const rawOwner = item.owner
+        ? resolveSpeakerDisplayName(meeting.speakerNames, item.owner)
+        : "";
+      const owner = rawOwner ? neutralizeMarkdownText(rawOwner) : "Unassigned";
       lines.push(`- [ ] ${text} (${owner || "Unassigned"})`);
     }
     lines.push("");
@@ -294,7 +325,7 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
   } else {
     for (const seg of meeting.segments) {
       const ts = formatTimestampMmSs(seg.startMs);
-      const rawSpeaker = meeting.speakerNames[seg.speaker] ?? seg.speaker;
+      const rawSpeaker = resolveSpeakerDisplayName(meeting.speakerNames, seg.speaker);
       const speaker = neutralizeMarkdownText(rawSpeaker) || "Speaker";
       const text = neutralizeMarkdownText(seg.text);
       lines.push(`**[${ts}] ${speaker}:** ${text}`);

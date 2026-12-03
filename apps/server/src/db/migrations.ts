@@ -89,6 +89,15 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 3,
+    name: "add_is_demo",
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE meetings ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;
+      `);
+    },
+  },
 ];
 
 /**

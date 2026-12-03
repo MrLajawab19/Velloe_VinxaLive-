@@ -1,4 +1,4 @@
-# Manual Test Checklist (Phases 2, 3a, 4 & 5)
+# Manual Test Checklist (Phases 2–6)
 
 Run the app locally with mock providers:
 
@@ -86,3 +86,23 @@ Verify each item in **desktop Chrome** and **desktop Edge**:
 19. **Permanent Delete confirmation & cleanup:**
     - On both `/` and `/meetings/[id]`, click **Delete** and verify Cancel is focused by default, Escape closes the dialog and restores focus, and the permanent-loss warning lists transcript, notes, search index, share link, and audio.
     - Confirm deletion, verify navigation back to `/`, confirm searching for the deleted meeting shows `"No meetings match"`, and confirm any previously created `/shared/<token>` returns `"This link is no longer available"`.
+
+## Phase 6: Demo Mode, Speaker Rename, Health Gate & Accessibility
+
+20. **Idempotent DB seed (`npm run seed`):**
+    - Run `npm run seed` twice against mock defaults; verify 3 `Demo (simulated)` meetings (including mixed Hindi + English) are created on run 1, skipped on run 2 (identical counts), and non-demo meetings are untouched.
+    - Verify `NODE_ENV=production` causes `npm run seed` to exit with a non-zero status and clear refusal message.
+21. **Demo Mode on `/record`:**
+    - Select **Demo mode (simulated conversation, no microphone)**; verify confirmation text clearly states nothing is recorded and conversation is simulated.
+    - Confirm clicking **Start simulated demo** does **not** trigger microphone or screen/tab permission prompts, displays the persistent `Demo (simulated), not your voice` banner and `Simulated` source badge, streams mock utterances, and navigates cleanly on Stop.
+    - Confirm Demo meetings render `Demo (simulated)` and `Source: Simulated` (never `"Microphone"`) on `/`, `/meetings/[id]`, `/shared/<token>`, `.md`, and `.pdf`.
+22. **Health gate on `/record` & provider badge on `/`:**
+    - On `/`, verify header pill shows `Mock providers` (or `Live: <stt> + <llm>`) with tooltip and no secret/model/endpoint leakage.
+    - Stop the backend server while on `/record`: verify `"Cannot reach the server"` appears with **Retry**, **Start** is disabled, and restarting the backend re-enables **Start** automatically within 5 seconds (or immediately on **Retry**).
+23. **Inline title edit & speaker rename:**
+    - On `/meetings/[id]`, click **Edit title**, edit text (`Enter` saves, `Escape` cancels), reload page, and confirm title persists and FTS search matches the new title.
+    - Click **Rename** on `Speaker 1`, test invalid duplicate / `Speaker 2` conflict error, save a valid name (e.g. `Priya *Lead*`), and verify transcript rows, Action Item owners, Markdown/PDF exports, and `/shared/[token]` reflect the new name alongside the summary helper note. Click **Reset** to restore `Speaker 1`.
+24. **404 boundary, responsive mobile layout (375px), & keyboard/reduced-motion:**
+    - Visit `/meetings/nonexistent-id` and `/does-not-exist`: confirm friendly 404 states with **Back to meetings**.
+    - Inspect `/`, `/record`, `/meetings/[id]` at `375px` viewport width with no horizontal overflow or clipped buttons.
+    - Press `Tab` at page top to verify **Skip to content** link focuses `#main-content`; test with OS/browser Reduced Motion enabled to confirm pulse/spin animations stop.

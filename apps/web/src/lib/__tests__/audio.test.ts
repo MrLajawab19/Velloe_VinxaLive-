@@ -8,6 +8,8 @@ import {
   CHUNK_BYTES,
   downsampleAndConvertToPcm16,
   floatToPcm16Sample,
+  isBrowserCaptureSupported,
+  isDisplayMediaSupported,
   Pcm16Resampler,
   requestMicStream,
   requestTabStream,
@@ -219,5 +221,85 @@ describe("consent guard & capture copy", () => {
     expect(getLatencyBadgeTone(1200)).toBe("amber");
     expect(getLatencyBadgeTone(2000)).toBe("amber");
     expect(getLatencyBadgeTone(2001)).toBe("red");
+  });
+
+  it("checks browser capture and display media capability safely with mocked globals", () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          AudioContext: function MockAudioContext() {},
+          AudioWorkletNode: function MockAudioWorkletNode() {},
+        },
+      });
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          mediaDevices: {
+            getUserMedia: async () => ({}),
+            getDisplayMedia: async () => ({}),
+          },
+        },
+      });
+
+      expect(isBrowserCaptureSupported()).toBe(true);
+      expect(isDisplayMediaSupported()).toBe(true);
+
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          mediaDevices: {
+            getUserMedia: async () => ({}),
+          },
+        },
+      });
+      expect(isBrowserCaptureSupported()).toBe(true);
+      expect(isDisplayMediaSupported()).toBe(false);
+
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {},
+      });
+      expect(isBrowserCaptureSupported()).toBe(false);
+    } finally {
+      if (originalWindow) {
+        Object.defineProperty(globalThis, "window", originalWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+      if (originalNavigator) {
+        Object.defineProperty(globalThis, "navigator", originalNavigator);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    }
+  });
+
+  it("contains zero dangerouslySetInnerHTML usages in apps/web source files", () => {
+    const webSrcRoot = path.resolve(__dirname, "../..");
+    const files: string[] = [];
+
+    function walk(dir: string): void {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "__tests__" && entry.name !== "node_modules") {
+            walk(full);
+          }
+        } else if (/\.(ts|tsx|js|jsx|mjs)$/.test(entry.name)) {
+          files.push(full);
+        }
+      }
+    }
+
+    walk(webSrcRoot);
+    expect(files.length).toBeGreaterThan(5);
+    for (const file of files) {
+      const content = fs.readFileSync(file, "utf-8");
+      expect(content).not.toContain("dangerouslySetInnerHTML");
+    }
   });
 });

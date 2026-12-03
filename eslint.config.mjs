@@ -39,6 +39,9 @@ export default defineConfig([
     files: ["apps/web/**/*.{js,jsx,mjs,ts,tsx}"],
     ignores: ["apps/web/public/audio-processor.js"],
     extends: [nextVitals, nextTs],
+    rules: {
+      "react/no-danger": "error",
+    },
     settings: {
       next: {
         rootDir: "apps/web/",

@@ -33,6 +33,7 @@ function makeMeetingDetail(overrides: Partial<MeetingDetail> = {}): MeetingDetai
     title: "Release Planning Sync",
     status: "done",
     source: "both",
+    isDemo: false,
     language: "en",
     consentAt: "2026-12-03T10:00:00.000Z",
     startedAt: "2026-12-03T10:00:05.000Z",
@@ -380,5 +381,38 @@ describe("GET /api/meetings/:id/export.md and export.pdf", () => {
     // Uncompressed Helvetica TJ hex encodes unsupported glyphs (emoji + Hindi) as "?" (0x3f).
     expect(fallbackRaw).toContain("3f203f3f3f3f3f");
     expect(missingFontWarnings).toEqual([{ meetingId: "fallback-id", errorClass: "Error" }]);
+  });
+
+  it("renders demo PDF banner with Simulated source and maps speaker display names onto action item owners", async () => {
+    const renderedTexts: string[] = [];
+    const demoMeeting = makeMeetingDetail({
+      source: "mic",
+      isDemo: true,
+      speakerNames: { "Speaker 1": "Priya" },
+      actionItems: [
+        {
+          id: "act-demo-1",
+          meetingId: "export-test-id",
+          text: "Review launch checklist",
+          owner: "Speaker 1",
+          due: null,
+        },
+      ],
+    });
+
+    const pdf = await generateMeetingPdfBuffer(demoMeeting, {
+      compress: false,
+      onRenderText: (text) => {
+        renderedTexts.push(text);
+      },
+    });
+    expect(pdf.subarray(0, 5).toString("latin1")).toBe("%PDF-");
+
+    const combined = renderedTexts.join("\n");
+    expect(combined).toContain("Demo recording (simulated conversation)");
+    expect(combined).toContain("Source: Simulated");
+    expect(combined).not.toContain("Microphone");
+    expect(combined).not.toContain("Browser tab");
+    expect(combined).toContain("[ ] Review launch checklist (Priya)");
   });
 });

@@ -811,4 +811,89 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       await app.close();
     }
   });
+
+  it("never touches injected real STT or real LLM for a demo=true WebSocket meeting, while real meetings do", async () => {
+    const { dbPath, audioDir } = createTempHarness();
+    const env = parseEnv({
+      DATABASE_PATH: dbPath,
+      AUDIO_DIR: audioDir,
+      WEB_ORIGIN: "http://localhost:3000",
+      PUBLIC_BASE_URL: "http://localhost:3000",
+    });
+
+    let realSttCalls = 0;
+    let realLlmCalls = 0;
+
+    const app = await buildApp(env, {
+      sttBackoffMs: [5, 5],
+      createSttProvider: () => ({
+        name: "deepgram",
+        supportsDiarization: true,
+        async createSession() {
+          realSttCalls += 1;
+          throw new SttAuthError("Should never be called for demo");
+        },
+      }),
+      createLlmProvider: () => ({
+        name: "openai",
+        async generateJson() {
+          realLlmCalls += 1;
+          throw new Error("Real LLM should not be called for demo");
+        },
+        async generateText() {
+          realLlmCalls += 1;
+          return "";
+        },
+      }),
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const wsBase = address.replace("http://", "ws://");
+
+      // 1. Demo meeting succeeds end-to-end with zero calls to real providers
+      const demoRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic", language: "en", demo: true },
+      });
+      expect(demoRes.statusCode).toBe(201);
+      const { id: demoId } = demoRes.json() as { id: string };
+
+      const demoWs = await openWsClient(`${wsBase}/ws/meetings/${demoId}/stream`);
+      demoWs.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      const readyMsg = await demoWs.waitForMessage((m) => m.type === "ready");
+      expect(readyMsg).toEqual({ type: "ready", provider: "mock" });
+      await demoWs.waitForMessage((m) => m.type === "final");
+
+      demoWs.ws.send(JSON.stringify({ type: "stop" }));
+      await demoWs.waitForMessage((m) => m.type === "status" && m.state === "done");
+      await demoWs.waitForClose();
+
+      let detail = (await app.inject({ method: "GET", url: `/api/meetings/${demoId}` })).json();
+      for (let i = 0; i < 40 && detail.status === "finalizing"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        detail = (await app.inject({ method: "GET", url: `/api/meetings/${demoId}` })).json();
+      }
+      expect(detail.status).toBe("done");
+      expect(detail.isDemo).toBe(true);
+      expect(realSttCalls).toBe(0);
+      expect(realLlmCalls).toBe(0);
+
+      // 2. Normal non-demo meeting DOES call real STT
+      const normalRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic", language: "en", demo: false },
+      });
+      const { id: normalId } = normalRes.json() as { id: string };
+      const normalWs = await openWsClient(`${wsBase}/ws/meetings/${normalId}/stream`);
+      normalWs.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      await normalWs.waitForMessage((m) => m.type === "status" && m.state === "error");
+      await normalWs.waitForClose();
+      expect(realSttCalls).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
 });

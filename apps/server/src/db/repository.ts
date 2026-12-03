@@ -14,16 +14,28 @@ import {
   type SearchResultItem,
   type SearchSnippetPart,
   type SharedMeetingView,
+  SPEAKER_KEY_REGEX,
   type SpeakerNameMap,
 } from "@vinxa/shared";
 import type Database from "better-sqlite3";
 import { resolveRepoPath } from "./connection.js";
+
+/**
+ * Thrown when a repository mutation violates domain validation rules (maps to HTTP 400).
+ */
+export class MeetingValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MeetingValidationError";
+  }
+}
 
 interface RawMeetingRow {
   id: string;
   title: string;
   status: string;
   source: string;
+  is_demo: number;
   language: string;
   consent_at: string;
   started_at: string;
@@ -76,10 +88,15 @@ interface RawSearchRow {
 export type SearchHit = SearchResultItem;
 
 export interface CreateMeetingInput {
+  id?: string;
   source: MeetingSource;
   language: string;
   title?: string;
   audioPath?: string | null;
+  isDemo?: boolean;
+  consentAt?: string;
+  startedAt?: string;
+  createdAt?: string;
 }
 
 export interface InsertSegmentInput {
@@ -101,7 +118,7 @@ export interface SetNotesInput {
 
 export interface UpdateMeetingInput {
   title?: string;
-  speakerNames?: Record<string, string>;
+  speakerNames?: Record<string, string | null>;
 }
 
 function mapMeetingRow(row: RawMeetingRow): Meeting {
@@ -110,6 +127,7 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     title: row.title,
     status: MeetingStatusSchema.parse(row.status),
     source: MeetingSourceSchema.parse(row.source),
+    isDemo: row.is_demo === 1,
     language: row.language,
     consentAt: row.consent_at,
     startedAt: row.started_at,
@@ -161,7 +179,7 @@ export function buildSafeFtsQuery(rawQuery: string): string | null {
   const tokens = rawQuery
     .trim()
     .split(/\s+/)
-    .map((token) => token.replace(/[^\p{L}\p{N}_]/gu, ""))
+    .map((token) => token.replace(/[^\p{L}\p{M}\p{N}_]/gu, ""))
     .filter((token) => token.length > 0);
 
   if (tokens.length === 0) {
@@ -281,11 +299,11 @@ export function createMeetingRepository(
 ): MeetingRepository {
   const stmtInsertMeeting = db.prepare(`
     INSERT INTO meetings (
-      id, title, status, source, language,
+      id, title, status, source, is_demo, language,
       consent_at, started_at, ended_at, duration_ms,
       summary, share_token, audio_path, created_at
     ) VALUES (
-      @id, @title, @status, @source, @language,
+      @id, @title, @status, @source, @is_demo, @language,
       @consent_at, @started_at, NULL, NULL,
       NULL, NULL, @audio_path, @created_at
     )
@@ -315,6 +333,10 @@ export function createMeetingRepository(
     SELECT speaker, display_name FROM speaker_names WHERE meeting_id = ?
   `);
 
+  const stmtGetDistinctSpeakers = db.prepare(`
+    SELECT DISTINCT speaker FROM segments WHERE meeting_id = ?
+  `);
+
   const stmtUpdateTitle = db.prepare(`
     UPDATE meetings SET title = ? WHERE id = ?
   `);
@@ -323,6 +345,10 @@ export function createMeetingRepository(
     INSERT INTO speaker_names (meeting_id, speaker, display_name)
     VALUES (?, ?, ?)
     ON CONFLICT(meeting_id, speaker) DO UPDATE SET display_name = excluded.display_name
+  `);
+
+  const stmtDeleteSpeakerName = db.prepare(`
+    DELETE FROM speaker_names WHERE meeting_id = ? AND speaker = ?
   `);
 
   const stmtInsertSegment = db.prepare(`
@@ -424,7 +450,14 @@ export function createMeetingRepository(
     const speakerRows = stmtGetSpeakerNames.all(meeting.id) as RawSpeakerNameRow[];
     const speakerNames: SpeakerNameMap = {};
     for (const entry of speakerRows) {
-      speakerNames[entry.speaker] = entry.display_name;
+      if (SPEAKER_KEY_REGEX.test(entry.speaker)) {
+        Object.defineProperty(speakerNames, entry.speaker, {
+          value: entry.display_name,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
     }
 
     return {
@@ -465,7 +498,7 @@ export function createMeetingRepository(
 
   return {
     createMeeting(input: CreateMeetingInput): Meeting {
-      const id = crypto.randomUUID();
+      const id = input.id ?? crypto.randomUUID();
       const now = new Date().toISOString();
       const status = MeetingStatusSchema.parse("recording");
       const source = MeetingSourceSchema.parse(input.source);
@@ -477,11 +510,12 @@ export function createMeetingRepository(
         title,
         status,
         source,
+        is_demo: input.isDemo ? 1 : 0,
         language: input.language,
-        consent_at: now,
-        started_at: now,
+        consent_at: input.consentAt ?? now,
+        started_at: input.startedAt ?? now,
         audio_path: audioPath,
-        created_at: now,
+        created_at: input.createdAt ?? now,
       });
 
       const created = stmtGetMeetingById.get(id) as RawMeetingRow;
@@ -505,17 +539,65 @@ export function createMeetingRepository(
           return null;
         }
 
-        if (patch.title !== undefined) {
-          stmtUpdateTitle.run(patch.title, id);
-        }
-
         if (patch.speakerNames !== undefined) {
-          for (const [speaker, displayName] of Object.entries(patch.speakerNames)) {
-            stmtUpsertSpeakerName.run(id, speaker, displayName);
+          const patchKeys = Object.getOwnPropertyNames(patch.speakerNames);
+          const existingSpeakers = new Set(
+            (stmtGetDistinctSpeakers.all(id) as Array<{ speaker: string }>).map((r) => r.speaker),
+          );
+
+          const merged = new Map<string, string>();
+          for (const row of stmtGetSpeakerNames.all(id) as RawSpeakerNameRow[]) {
+            merged.set(row.speaker, row.display_name);
+          }
+
+          for (const speaker of patchKeys) {
+            if (!SPEAKER_KEY_REGEX.test(speaker)) {
+              throw new MeetingValidationError(
+                `Invalid speaker key "${speaker}"; expected "Speaker N"`,
+              );
+            }
+            if (!existingSpeakers.has(speaker)) {
+              throw new MeetingValidationError(
+                `Speaker "${speaker}" does not exist in this meeting`,
+              );
+            }
+            const nextValue = patch.speakerNames[speaker];
+            if (nextValue === null) {
+              merged.delete(speaker);
+            } else if (typeof nextValue === "string") {
+              merged.set(speaker, nextValue);
+            }
+          }
+
+          // Reject case-insensitive duplicates across other speakers' display names
+          // and other speakers' default "Speaker N" labels.
+          for (const [speaker, customName] of merged.entries()) {
+            const customLower = customName.toLowerCase();
+            for (const other of existingSpeakers) {
+              if (other === speaker) {
+                continue;
+              }
+              const otherDisplayLower = (merged.get(other) ?? other).toLowerCase();
+              if (customLower === otherDisplayLower || customLower === other.toLowerCase()) {
+                throw new MeetingValidationError(
+                  `Speaker name "${customName}" conflicts with another speaker in this meeting`,
+                );
+              }
+            }
+          }
+
+          for (const speaker of patchKeys) {
+            const nextValue = patch.speakerNames[speaker];
+            if (nextValue === null) {
+              stmtDeleteSpeakerName.run(id, speaker);
+            } else if (typeof nextValue === "string") {
+              stmtUpsertSpeakerName.run(id, speaker, nextValue);
+            }
           }
         }
 
         if (patch.title !== undefined) {
+          stmtUpdateTitle.run(patch.title, id);
           indexMeetingInternal(id);
         }
 
@@ -738,6 +820,7 @@ export function createMeetingRepository(
         title: detail.title,
         status: detail.status,
         source: detail.source,
+        isDemo: detail.isDemo,
         language: detail.language,
         startedAt: detail.startedAt,
         endedAt: detail.endedAt,

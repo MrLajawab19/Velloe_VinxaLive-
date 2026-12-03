@@ -3,6 +3,7 @@
 import {
   computeLagMs,
   CreateMeetingResponseSchema,
+  HealthResponseSchema,
   type LatencyStats,
   type MeetingSource,
   RollingLatencyTracker,
@@ -36,10 +37,38 @@ interface TranscriptLine {
   endMs: number;
 }
 
+type CaptureMode = MeetingSource | "demo";
 type Phase = "setup" | "starting" | "recording" | "stopping" | "ended_with_error";
+type ServerHealthStatus = "checking" | "healthy" | "unreachable";
 
 const STOP_TIMEOUT_MS = 10_000;
+const HEALTH_TIMEOUT_MS = 3_000;
+const HEALTH_POLL_INTERVAL_MS = 5_000;
 const emptySubscribe = () => () => {};
+
+async function probeServerHealth(outerSignal?: AbortSignal): Promise<"healthy" | "unreachable"> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener("abort", onOuterAbort);
+
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/health`, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      return "unreachable";
+    }
+    const parsed = HealthResponseSchema.safeParse(await res.json());
+    return parsed.success ? "healthy" : "unreachable";
+  } catch {
+    return "unreachable";
+  } finally {
+    window.clearTimeout(timer);
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  }
+}
 
 export default function RecordPage() {
   const router = useRouter();
@@ -54,9 +83,10 @@ export default function RecordPage() {
     () => null,
   );
 
-  const [source, setSource] = useState<MeetingSource>("mic");
+  const [mode, setMode] = useState<CaptureMode>("mic");
   const [language, setLanguage] = useState("en");
   const [phase, setPhase] = useState<Phase>("setup");
+  const [serverHealth, setServerHealth] = useState<ServerHealthStatus>("checking");
   const [connectionState, setConnectionState] = useState<WsConnectionState>("connecting");
   const [providerName, setProviderName] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -99,17 +129,64 @@ export default function RecordPage() {
     originalTitleRef.current = document.title;
   }, []);
 
+  // Check /api/health when entering setup.
+  useEffect(() => {
+    if (phase !== "setup") {
+      return;
+    }
+
+    const controller = new AbortController();
+    void probeServerHealth(controller.signal).then((status) => {
+      if (!controller.signal.aborted) {
+        setServerHealth(status);
+      }
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [phase]);
+
+  // Re-check /api/health every 5 seconds while unreachable on setup.
+  useEffect(() => {
+    if (phase !== "setup" || serverHealth !== "unreachable") {
+      return;
+    }
+
+    const controller = new AbortController();
+    const intervalId = window.setInterval(() => {
+      void probeServerHealth(controller.signal).then((status) => {
+        if (!controller.signal.aborted) {
+          setServerHealth(status);
+        }
+      });
+    }, HEALTH_POLL_INTERVAL_MS);
+
+    return () => {
+      controller.abort();
+      window.clearInterval(intervalId);
+    };
+  }, [phase, serverHealth]);
+
+  const handleRetryHealth = () => {
+    setServerHealth("checking");
+    void probeServerHealth().then((status) => {
+      setServerHealth(status);
+    });
+  };
+
   // Update browser tab title while recording is active.
   useEffect(() => {
     if (phase === "recording" || phase === "starting" || phase === "stopping") {
-      document.title = "● Recording";
+      document.title =
+        mode === "demo" ? "● Demo playback — Vinxa Live" : "● Recording — Vinxa Live";
     } else {
-      document.title = originalTitleRef.current;
+      document.title = "New Recording — Vinxa Live";
     }
     return () => {
       document.title = originalTitleRef.current;
     };
-  }, [phase]);
+  }, [mode, phase]);
 
   // Elapsed recording timer.
   useEffect(() => {
@@ -280,6 +357,15 @@ export default function RecordPage() {
     if (isStartingRef.current || hasStartedRef.current) {
       return;
     }
+    const isDemo = mode === "demo";
+    const apiSource: MeetingSource = isDemo ? "mic" : mode;
+    if (!isDemo && browserSupported !== true) {
+      setErrorMessage(
+        "Live audio capture is not supported in this browser. Select Demo mode or open Chrome/Edge.",
+      );
+      return;
+    }
+
     isStartingRef.current = true;
     isStoppingRef.current = false;
     setErrorMessage(null);
@@ -296,8 +382,8 @@ export default function RecordPage() {
     setFinals([]);
     setPartial(null);
     setActiveSources({
-      mic: source === "mic" || source === "both",
-      tab: source === "tab" || source === "both",
+      mic: !isDemo && (apiSource === "mic" || apiSource === "both"),
+      tab: !isDemo && (apiSource === "tab" || apiSource === "both"),
     });
     reachedLiveRef.current = false;
     finalsCountRef.current = 0;
@@ -310,8 +396,9 @@ export default function RecordPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           consent: true,
-          source,
+          source: apiSource,
           language,
+          demo: isDemo,
         }),
       });
       if (!res.ok) {
@@ -328,28 +415,31 @@ export default function RecordPage() {
       meetingIdRef.current = createdId;
       setMeetingId(createdId);
 
-      // Consent is recorded; now request mic and/or tab audio and resume AudioContext.
-      const capture = await startAudioCapture({
-        source,
-        consented: true,
-        onChunk: (pcm16Chunk) => {
-          const activeWs = wsRef.current;
-          if (activeWs && activeWs.readyState === WebSocket.OPEN) {
-            if (firstAudioSentAtRef.current === null) {
-              firstAudioSentAtRef.current = performance.now();
+      // In live mode, consent is recorded — now request mic/tab audio and resume AudioContext.
+      // In Demo mode, nothing is recorded and no browser media APIs are called.
+      if (!isDemo) {
+        const capture = await startAudioCapture({
+          source: apiSource,
+          consented: true,
+          onChunk: (pcm16Chunk) => {
+            const activeWs = wsRef.current;
+            if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+              if (firstAudioSentAtRef.current === null) {
+                firstAudioSentAtRef.current = performance.now();
+              }
+              activeWs.send(pcm16Chunk);
             }
-            activeWs.send(pcm16Chunk);
-          }
-        },
-        onSourceStatusChange: (status) => {
-          setActiveSources({ mic: status.micActive, tab: status.tabActive });
-          setSourceNotice(status.notice);
-        },
-        onAllSourcesEnded: (reason) => {
-          void handleStopWithNotice(reason);
-        },
-      });
-      captureRef.current = capture;
+          },
+          onSourceStatusChange: (status) => {
+            setActiveSources({ mic: status.micActive, tab: status.tabActive });
+            setSourceNotice(status.notice);
+          },
+          onAllSourcesEnded: (reason) => {
+            void handleStopWithNotice(reason);
+          },
+        });
+        captureRef.current = capture;
+      }
 
       const ws = new WebSocket(getMeetingWsUrl(createdId));
       ws.binaryType = "arraybuffer";
@@ -465,7 +555,7 @@ export default function RecordPage() {
       hasStartedRef.current = false;
       isStartingRef.current = false;
       setPhase("setup");
-      const described = describeCaptureError(err, source);
+      const described = describeCaptureError(err, mode === "demo" ? "mic" : mode);
       setErrorMessage(described.message);
       setShowTryAgain(described.canRetry);
     }
@@ -497,31 +587,15 @@ export default function RecordPage() {
     box.scrollTop = box.scrollHeight;
   };
 
-  if (browserSupported === false) {
-    return (
-      <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-10">
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-6 text-amber-950">
-          <h1 className="text-xl font-semibold">Browser not supported</h1>
-          <p className="mt-2 text-sm">
-            Live audio capture requires <code>getUserMedia</code> and <code>AudioWorklet</code>.
-            Please open Vinxa Live in the latest desktop version of Google Chrome or Microsoft Edge.
-          </p>
-          <Link
-            href="/"
-            className="mt-4 inline-block rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
-          >
-            Back to home
-          </Link>
-        </div>
-      </main>
-    );
-  }
-
-  const activeSourceLabel = formatActiveSourceLabel(
-    source,
-    phase === "recording" || phase === "stopping" ? activeSources : undefined,
-  );
-  const isMockProvider = providerName === "mock" || providerName === null;
+  const isDemoMode = mode === "demo";
+  const activeSourceLabel = isDemoMode
+    ? "Simulated"
+    : formatActiveSourceLabel(
+        mode,
+        phase === "recording" || phase === "stopping" ? activeSources : undefined,
+      );
+  const startDisabled = serverHealth !== "healthy" || (!isDemoMode && browserSupported !== true);
+  const isMockProvider = isDemoMode || providerName === "mock" || providerName === null;
   const latencyTone = latencyStats.p95Ms !== null ? getLatencyBadgeTone(latencyStats.p95Ms) : null;
   const latencyBadgeClass =
     latencyTone === "green"
@@ -533,31 +607,82 @@ export default function RecordPage() {
           : "bg-slate-100 text-slate-700 border-slate-200";
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col px-6 py-8">
-      <div className="flex items-center justify-between">
-        <Link href="/" className="text-sm font-medium text-slate-600 hover:text-slate-900">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto flex min-h-screen max-w-3xl flex-col px-4 py-8 sm:px-6"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Link
+          href="/"
+          className="text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+        >
           &larr; Back to meetings
         </Link>
         {(phase === "recording" || phase === "starting" || phase === "stopping") && (
           <div
             role="status"
             aria-live="polite"
-            className="inline-flex items-center gap-2.5 rounded-full border border-red-200 bg-red-50 px-3.5 py-1.5 text-sm font-medium text-red-800"
+            className={`inline-flex items-center gap-2.5 rounded-full border px-3.5 py-1.5 text-sm font-medium ${
+              isDemoMode
+                ? "border-amber-300 bg-amber-50 text-amber-900"
+                : "border-red-200 bg-red-50 text-red-800"
+            }`}
           >
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" />
-            <span>Recording</span>
-            <span className="text-xs text-red-700">&middot; {activeSourceLabel}</span>
-            <span className="font-mono text-xs text-red-700">{formatTimestampMmSs(elapsedMs)}</span>
+            <span
+              className={`h-2.5 w-2.5 animate-pulse rounded-full motion-reduce:animate-none ${
+                isDemoMode ? "bg-amber-600" : "bg-red-600"
+              }`}
+            />
+            <span>{isDemoMode ? "Demo (simulated)" : "Recording"}</span>
+            <span className={`text-xs ${isDemoMode ? "text-amber-800" : "text-red-700"}`}>
+              &middot; {activeSourceLabel}
+            </span>
+            <span className={`font-mono text-xs ${isDemoMode ? "text-amber-800" : "text-red-700"}`}>
+              {formatTimestampMmSs(elapsedMs)}
+            </span>
           </div>
         )}
       </div>
 
       {phase === "setup" && (
-        <section className="mt-6 rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <section className="mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
           <h1 className="text-2xl font-semibold text-slate-900">New meeting recording</h1>
           <p className="mt-1 text-sm text-slate-600">
             Choose your audio source, confirm consent, and start live transcription.
           </p>
+
+          {serverHealth === "unreachable" && (
+            <div
+              role="alert"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 p-3.5 text-sm text-red-900"
+            >
+              <div>
+                <p className="font-semibold">Cannot reach the server</p>
+                <p className="mt-0.5 text-xs text-red-800">
+                  Make sure the Vinxa Live server is running. Retrying automatically every 5
+                  seconds.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetryHealth}
+                className="rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {browserSupported === false && (
+            <div
+              role="status"
+              className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-sm text-amber-950"
+            >
+              Live audio capture requires <code>getUserMedia</code> and <code>AudioWorklet</code> in
+              desktop Chrome or Edge. You can still use Demo mode below without a microphone.
+            </div>
+          )}
 
           {errorMessage && (
             <div
@@ -581,74 +706,108 @@ export default function RecordPage() {
             <legend className="text-sm font-semibold text-slate-900">Audio source</legend>
             <div className="mt-2 grid gap-3 sm:grid-cols-3">
               <label
-                className={`flex cursor-pointer items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
-                  source === "mic"
-                    ? "border-slate-900 bg-slate-50 text-slate-900"
-                    : "border-slate-200 bg-white text-slate-700"
+                className={`flex items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
+                  browserSupported === false
+                    ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400"
+                    : mode === "mic"
+                      ? "cursor-pointer border-slate-900 bg-slate-50 text-slate-900"
+                      : "cursor-pointer border-slate-200 bg-white text-slate-700"
                 }`}
               >
                 <input
                   type="radio"
-                  name="source"
+                  name="capture-mode"
                   value="mic"
-                  checked={source === "mic"}
-                  onChange={() => setSource("mic")}
+                  disabled={browserSupported === false}
+                  checked={mode === "mic"}
+                  onChange={() => setMode("mic")}
                 />
                 <span>Microphone</span>
               </label>
 
               <label
                 className={`flex items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
-                  displayMediaSupported === false
+                  browserSupported === false || displayMediaSupported === false
                     ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400"
-                    : source === "tab"
+                    : mode === "tab"
                       ? "cursor-pointer border-slate-900 bg-slate-50 text-slate-900"
                       : "cursor-pointer border-slate-200 bg-white text-slate-700"
                 }`}
               >
                 <input
                   type="radio"
-                  name="source"
+                  name="capture-mode"
                   value="tab"
-                  disabled={displayMediaSupported === false}
-                  checked={source === "tab"}
-                  onChange={() => setSource("tab")}
+                  disabled={browserSupported === false || displayMediaSupported === false}
+                  checked={mode === "tab"}
+                  onChange={() => setMode("tab")}
                 />
                 <span>Browser tab</span>
               </label>
 
               <label
                 className={`flex items-center gap-2 rounded-lg border-2 px-3.5 py-3 text-sm font-medium ${
-                  displayMediaSupported === false
+                  browserSupported === false || displayMediaSupported === false
                     ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400"
-                    : source === "both"
+                    : mode === "both"
                       ? "cursor-pointer border-slate-900 bg-slate-50 text-slate-900"
                       : "cursor-pointer border-slate-200 bg-white text-slate-700"
                 }`}
               >
                 <input
                   type="radio"
-                  name="source"
+                  name="capture-mode"
                   value="both"
-                  disabled={displayMediaSupported === false}
-                  checked={source === "both"}
-                  onChange={() => setSource("both")}
+                  disabled={browserSupported === false || displayMediaSupported === false}
+                  checked={mode === "both"}
+                  onChange={() => setMode("both")}
                 />
                 <span>Both (Mic + Tab)</span>
               </label>
             </div>
-            {source === "both" && (
+            {mode === "both" && (
               <p className="mt-2 text-xs text-slate-600">
                 Tip: Use headphones in Both mode to prevent tab audio from echoing into your
                 microphone.
               </p>
             )}
-            {(source === "tab" || source === "both") && (
+            {(mode === "tab" || mode === "both") && (
               <p className="mt-1 text-xs text-slate-600">
                 In the browser picker, select a <strong>Browser Tab</strong> and make sure{" "}
                 <strong>Share tab audio</strong> is checked.
               </p>
             )}
+
+            <div className="mt-4 border-t border-slate-200 pt-4">
+              <p className="mb-2 text-xs font-semibold tracking-wide text-slate-600 uppercase">
+                No-mic fallback
+              </p>
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-lg border-2 px-3.5 py-3 text-sm ${
+                  mode === "demo"
+                    ? "border-amber-600 bg-amber-50 text-amber-950"
+                    : "border-dashed border-slate-300 bg-slate-50 text-slate-800 hover:border-slate-400"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="capture-mode"
+                  value="demo"
+                  checked={mode === "demo"}
+                  onChange={() => setMode("demo")}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="block font-semibold">
+                    Demo mode (simulated conversation, no microphone)
+                  </span>
+                  <span className="mt-0.5 block text-xs text-slate-600">
+                    Plays a built-in simulated meeting transcript and mock notes without opening
+                    your microphone or browser tab.
+                  </span>
+                </span>
+              </label>
+            </div>
           </fieldset>
 
           <div className="mt-5">
@@ -669,16 +828,25 @@ export default function RecordPage() {
           </div>
 
           <div className="mt-6 rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <h2 className="text-sm font-semibold text-slate-900">Recording consent</h2>
-            <p className="mt-1 text-sm text-slate-700">{getConsentCopy(source)}</p>
+            <h2 className="text-sm font-semibold text-slate-900">
+              {isDemoMode ? "Demo playback confirmation" : "Recording consent"}
+            </h2>
+            <p className="mt-1 text-sm text-slate-700">
+              {isDemoMode
+                ? "Nothing is recorded from your microphone or browser tab. The conversation played below is simulated for demonstration."
+                : getConsentCopy(mode)}
+            </p>
             <button
               type="button"
-              disabled={browserSupported !== true}
+              disabled={startDisabled}
               onClick={() => void handleConsentAndStart()}
               className="mt-4 inline-flex items-center justify-center rounded-lg bg-red-600 px-5 py-3 text-sm font-semibold text-white shadow-xs transition hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              I understand and everyone present has agreed
+              {isDemoMode ? "Start simulated demo" : "I understand and everyone present has agreed"}
             </button>
+            {serverHealth === "checking" && (
+              <p className="mt-2 text-xs text-slate-600">Checking server availability...</p>
+            )}
           </div>
         </section>
       )}
@@ -687,7 +855,16 @@ export default function RecordPage() {
         phase === "recording" ||
         phase === "stopping" ||
         phase === "ended_with_error") && (
-        <section className="mt-6 flex flex-1 flex-col rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <section className="mt-6 flex flex-1 flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
+          {isDemoMode && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-950"
+            >
+              Demo (simulated), not your voice
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-600">
               <span className="rounded-md bg-slate-100 px-2.5 py-1 text-slate-800">

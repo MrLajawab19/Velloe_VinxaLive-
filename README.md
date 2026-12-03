@@ -2,7 +2,7 @@
 
 Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 
-> Phase 5: full-text search with highlighted snippets, Markdown and Unicode PDF exports, read-only share pages, and hard-delete safety.
+> Phase 6: Demo mode fallback, deterministic seeding (`npm run seed`), inline title & speaker renaming, server health gate, accessibility, and demo runbook.
 
 ## Prerequisites
 
@@ -75,7 +75,19 @@ By default `PUBLIC_BASE_URL=http://localhost:3000` generates links that only res
 | `npm run sim`             | Stream `fixtures/sample.wav` over WebSocket and verify DB               |
 | `npm run check:providers` | Smoke-check configured cloud STT and LLM credentials                    |
 | `npm run measure-latency` | Stream a WAV over WebSocket and append p50/p95/max to `docs/LATENCY.md` |
-| `npm run seed`            | Placeholder (`not implemented yet`, Phase 6)                            |
+| `npm run seed`            | Idempotently seed 3 `Demo (simulated)` meetings (refuses production)    |
+
+To seed demo data (or re-create any deleted seed meeting):
+
+```bash
+npm run seed
+```
+
+To simulate a `demo=true` WebSocket session via CLI:
+
+```bash
+npm run sim -- --demo
+```
 
 ## Stream Simulator & Latency Measurement
 
@@ -135,4 +147,4 @@ Vinxa Live decouples transcript persistence from LLM notes generation so stoppin
 - `packages/shared` — Shared zod schemas and TypeScript types (`@vinxa/shared`)
 - `fixtures/` — Sample conversation transcript and `sample.wav` for mock/simulator runs
 - `scripts/` — Stream simulator (`simulate-stream.ts`) and WAV fixture generator
-- `docs/` — Project documentation (`DEPENDENCIES.md`, `MANUAL_TEST.md`, `PRIVACY.md`)
+- `docs/` — Project documentation (`DEPENDENCIES.md`, `DEMO_RUNBOOK.md`, `MANUAL_TEST.md`, `PRIVACY.md`)

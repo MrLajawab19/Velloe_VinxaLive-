@@ -3,17 +3,19 @@
 import {
   ApiErrorSchema,
   formatDurationHuman,
-  formatSourceLabel,
+  formatMeetingSourceDisplay,
   type MeetingDetail,
   MeetingDetailSchema,
   parseContentDispositionFilename,
   RegenerateMeetingResponseSchema,
+  resolveSpeakerDisplayName,
   sanitizeExportFilename,
+  sanitizeSingleLineInput,
   ShareMeetingResponseSchema,
 } from "@vinxa/shared";
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { notFound, useParams, useRouter } from "next/navigation";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "../../../components/ConfirmDialog";
 import { formatTimestampMmSs, getApiBaseUrl } from "../../../lib/format";
 import { buildOwnerShareUrl } from "../../../lib/snippet";
@@ -21,6 +23,7 @@ import { buildOwnerShareUrl } from "../../../lib/snippet";
 type DetailState =
   | { status: "loading" }
   | { status: "ready"; meeting: MeetingDetail }
+  | { status: "not_found" }
   | { status: "error"; message: string };
 
 const POLL_INTERVAL_MS = 2000;
@@ -63,6 +66,16 @@ export default function MeetingDetailPage() {
   const [deletePending, setDeletePending] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [titleSaving, setTitleSaving] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
+
+  const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
+  const [speakerDraft, setSpeakerDraft] = useState("");
+  const [speakerSaving, setSpeakerSaving] = useState(false);
+  const [speakerError, setSpeakerError] = useState<string | null>(null);
+
   const pollInFlightRef = useRef(false);
   const pollStartedAtRef = useRef<number | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
@@ -84,7 +97,7 @@ export default function MeetingDetailPage() {
           setPollingTimedOut(false);
         }
         if (res.status === 404) {
-          setState({ status: "error", message: "Meeting not found." });
+          setState({ status: "not_found" });
           return null;
         }
         if (!res.ok) {
@@ -141,6 +154,14 @@ export default function MeetingDetailPage() {
       }
     };
   }, [fetchMeeting, id]);
+
+  useEffect(() => {
+    if (state.status === "ready") {
+      document.title = `${state.meeting.title} — Vinxa Live`;
+    } else {
+      document.title = "Meeting — Vinxa Live";
+    }
+  }, [state]);
 
   useEffect(() => {
     return () => {
@@ -438,6 +459,121 @@ export default function MeetingDetailPage() {
     }
   };
 
+  const handleSaveTitle = async (event: FormEvent) => {
+    event.preventDefault();
+    if (state.status !== "ready" || titleSaving) {
+      return;
+    }
+    const cleaned = sanitizeSingleLineInput(titleDraft);
+    if (!cleaned || cleaned.length > 120) {
+      setTitleError("Title must be 1 to 120 characters.");
+      return;
+    }
+
+    setTitleSaving(true);
+    setTitleError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: cleaned }),
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setTitleError(
+          errBody.success ? errBody.data.message : `Could not save title (status ${res.status}).`,
+        );
+        return;
+      }
+      const parsed = MeetingDetailSchema.safeParse(await res.json());
+      if (!parsed.success) {
+        setTitleError("Unexpected meeting format returned by server.");
+        return;
+      }
+      setState({ status: "ready", meeting: parsed.data });
+      setEditingTitle(false);
+    } catch (err) {
+      setTitleError(err instanceof Error ? err.message : "Failed to update meeting title.");
+    } finally {
+      setTitleSaving(false);
+    }
+  };
+
+  const handleSaveSpeakerName = async (speakerKey: string, rawNextValue: string | null) => {
+    if (state.status !== "ready" || speakerSaving) {
+      return;
+    }
+
+    let nextValue: string | null = null;
+    if (rawNextValue !== null) {
+      const cleaned = sanitizeSingleLineInput(rawNextValue);
+      if (!cleaned || cleaned.length > 50) {
+        setSpeakerError("Speaker name must be 1 to 50 characters.");
+        return;
+      }
+      const cleanedLower = cleaned.toLowerCase();
+      for (const seg of state.meeting.segments) {
+        if (seg.speaker === speakerKey) {
+          continue;
+        }
+        const otherDisplay = resolveSpeakerDisplayName(state.meeting.speakerNames, seg.speaker);
+        if (
+          cleanedLower === otherDisplay.toLowerCase() ||
+          cleanedLower === seg.speaker.toLowerCase()
+        ) {
+          setSpeakerError(`Name "${cleaned}" conflicts with another speaker in this meeting.`);
+          return;
+        }
+      }
+      nextValue = cleaned;
+    }
+
+    setSpeakerSaving(true);
+    setSpeakerError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speakerNames: { [speakerKey]: nextValue } }),
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setSpeakerError(
+          errBody.success
+            ? errBody.data.message
+            : `Could not update speaker name (status ${res.status}).`,
+        );
+        return;
+      }
+      const parsed = MeetingDetailSchema.safeParse(await res.json());
+      if (!parsed.success) {
+        setSpeakerError("Unexpected meeting format returned by server.");
+        return;
+      }
+      setState({ status: "ready", meeting: parsed.data });
+      setEditingSpeaker(null);
+    } catch (err) {
+      setSpeakerError(err instanceof Error ? err.message : "Failed to update speaker name.");
+    } finally {
+      setSpeakerSaving(false);
+    }
+  };
+
+  if (state.status === "not_found") {
+    notFound();
+  }
+
+  const uniqueSpeakers: string[] = [];
+  if (state.status === "ready") {
+    const seen = new Set<string>();
+    for (const seg of state.meeting.segments) {
+      if (!seen.has(seg.speaker)) {
+        seen.add(seg.speaker);
+        uniqueSpeakers.push(seg.speaker);
+      }
+    }
+  }
+
   const badge = state.status === "ready" ? statusBadgeMeta(state.meeting.status) : null;
   const activeShareUrl =
     state.status === "ready"
@@ -457,7 +593,11 @@ export default function MeetingDetailPage() {
     exportingFormat !== null;
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col px-6 py-8">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto flex min-h-screen max-w-3xl flex-col px-4 py-8 sm:px-6"
+    >
       <div className="flex items-center justify-between">
         <Link
           href="/"
@@ -505,17 +645,90 @@ export default function MeetingDetailPage() {
       {state.status === "ready" && (
         <article className="mt-6 space-y-6">
           <header className="border-b border-slate-200 pb-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h1 className="text-2xl font-semibold text-slate-900">{state.meeting.title}</h1>
-              {badge && (
-                <span className={`rounded-full px-3 py-1 text-xs font-medium ${badge.className}`}>
-                  {badge.label}
-                </span>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              {!editingTitle ? (
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                  <h1 className="text-2xl font-semibold text-slate-900">{state.meeting.title}</h1>
+                  <button
+                    type="button"
+                    aria-label="Edit meeting title"
+                    onClick={() => {
+                      setTitleDraft(state.meeting.title);
+                      setTitleError(null);
+                      setEditingTitle(true);
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                  >
+                    Edit title
+                  </button>
+                </div>
+              ) : (
+                <form
+                  onSubmit={(e) => void handleSaveTitle(e)}
+                  className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+                >
+                  <label htmlFor="meeting-title-input" className="sr-only">
+                    Meeting title
+                  </label>
+                  <input
+                    id="meeting-title-input"
+                    type="text"
+                    value={titleDraft}
+                    disabled={titleSaving}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" && !titleSaving) {
+                        setEditingTitle(false);
+                        setTitleError(null);
+                      }
+                    }}
+                    maxLength={120}
+                    autoFocus
+                    className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-base font-semibold text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                  />
+                  <button
+                    type="submit"
+                    disabled={titleSaving}
+                    className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                  >
+                    {titleSaving ? "Saving..." : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={titleSaving}
+                    onClick={() => {
+                      setEditingTitle(false);
+                      setTitleError(null);
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                  >
+                    Cancel
+                  </button>
+                </form>
               )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {state.meeting.isDemo && (
+                  <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900">
+                    Demo (simulated)
+                  </span>
+                )}
+                {badge && (
+                  <span className={`rounded-full px-3 py-1 text-xs font-medium ${badge.className}`}>
+                    {badge.label}
+                  </span>
+                )}
+              </div>
             </div>
+            {titleError && (
+              <p role="alert" className="mt-2 text-xs font-medium text-red-700">
+                {titleError}
+              </p>
+            )}
             <p className="mt-1 text-xs text-slate-600">
               Started {new Date(state.meeting.startedAt).toLocaleString()} &middot;{" "}
-              {formatSourceLabel(state.meeting.source)} &middot; {state.meeting.language}
+              {formatMeetingSourceDisplay(state.meeting.source, state.meeting.isDemo)} &middot;{" "}
+              {state.meeting.language}
               {state.meeting.durationMs !== null
                 ? ` · Duration ${formatDurationHuman(state.meeting.durationMs)}`
                 : ""}
@@ -627,7 +840,7 @@ export default function MeetingDetailPage() {
                 <div className="flex items-center gap-3">
                   <span
                     aria-hidden="true"
-                    className="h-5 w-5 animate-spin rounded-full border-2 border-amber-700 border-t-transparent"
+                    className="h-5 w-5 animate-spin rounded-full border-2 border-amber-700 border-t-transparent motion-reduce:animate-none"
                   />
                   <div>
                     <p className="text-sm font-semibold">Generating notes...</p>
@@ -750,19 +963,145 @@ export default function MeetingDetailPage() {
                     <p className="mt-2 text-sm text-slate-500">No action items were recorded</p>
                   ) : (
                     <ul className="mt-3 space-y-2.5 text-sm text-slate-800">
-                      {state.meeting.actionItems.map((item) => (
-                        <li key={item.id} className="flex items-start justify-between gap-2">
-                          <span>{item.text}</span>
-                          <span className="shrink-0 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                            {item.owner ?? "Unassigned"}
-                          </span>
-                        </li>
-                      ))}
+                      {state.meeting.actionItems.map((item) => {
+                        const ownerLabel = item.owner
+                          ? resolveSpeakerDisplayName(state.meeting.speakerNames, item.owner)
+                          : "Unassigned";
+                        return (
+                          <li key={item.id} className="flex items-start justify-between gap-2">
+                            <span>{item.text}</span>
+                            <span className="shrink-0 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                              {ownerLabel}
+                            </span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
               </section>
             </>
+          )}
+
+          {uniqueSpeakers.length > 0 && (
+            <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-slate-900">Speakers</h2>
+                <p className="text-xs text-slate-600">
+                  Written summary text may still contain original Speaker N wording after renaming.
+                </p>
+              </div>
+              {speakerError && (
+                <p role="alert" className="mt-2 text-xs font-medium text-red-700">
+                  {speakerError}
+                </p>
+              )}
+              <ul className="mt-3 divide-y divide-slate-100">
+                {uniqueSpeakers.map((speaker) => {
+                  const hasCustom = Object.prototype.hasOwnProperty.call(
+                    state.meeting.speakerNames,
+                    speaker,
+                  );
+                  const currentDisplay = resolveSpeakerDisplayName(
+                    state.meeting.speakerNames,
+                    speaker,
+                  );
+                  const isEditingThis = editingSpeaker === speaker;
+
+                  return (
+                    <li
+                      key={speaker}
+                      className="flex flex-wrap items-center justify-between gap-3 py-2.5"
+                    >
+                      {!isEditingThis ? (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2 text-sm">
+                            <span className="font-semibold text-slate-900">{currentDisplay}</span>
+                            {hasCustom && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600">
+                                {speaker}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              aria-label={`Rename ${speaker}`}
+                              disabled={speakerSaving}
+                              onClick={() => {
+                                setSpeakerDraft(currentDisplay);
+                                setSpeakerError(null);
+                                setEditingSpeaker(speaker);
+                              }}
+                              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                            >
+                              Rename
+                            </button>
+                            {hasCustom && (
+                              <button
+                                type="button"
+                                aria-label={`Reset ${speaker} name`}
+                                disabled={speakerSaving}
+                                onClick={() => void handleSaveSpeakerName(speaker, null)}
+                                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleSaveSpeakerName(speaker, speakerDraft);
+                          }}
+                          className="flex w-full flex-wrap items-center gap-2"
+                        >
+                          <label htmlFor={`speaker-input-${speaker}`} className="sr-only">
+                            Display name for {speaker}
+                          </label>
+                          <input
+                            id={`speaker-input-${speaker}`}
+                            type="text"
+                            value={speakerDraft}
+                            disabled={speakerSaving}
+                            onChange={(e) => setSpeakerDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape" && !speakerSaving) {
+                                setEditingSpeaker(null);
+                                setSpeakerError(null);
+                              }
+                            }}
+                            maxLength={50}
+                            autoFocus
+                            className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                          />
+                          <button
+                            type="submit"
+                            disabled={speakerSaving}
+                            className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                          >
+                            {speakerSaving ? "Saving..." : "Save"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={speakerSaving}
+                            onClick={() => {
+                              setEditingSpeaker(null);
+                              setSpeakerError(null);
+                            }}
+                            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           )}
 
           <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
@@ -772,7 +1111,10 @@ export default function MeetingDetailPage() {
             ) : (
               <div className="mt-4 space-y-3">
                 {state.meeting.segments.map((seg) => {
-                  const displaySpeaker = state.meeting.speakerNames[seg.speaker] ?? seg.speaker;
+                  const displaySpeaker = resolveSpeakerDisplayName(
+                    state.meeting.speakerNames,
+                    seg.speaker,
+                  );
                   return (
                     <div key={seg.id} className="text-sm leading-relaxed text-slate-900">
                       <span className="mr-2 font-mono text-xs text-slate-500">

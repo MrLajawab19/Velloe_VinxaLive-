@@ -68,11 +68,67 @@ export type MeetingHighlight = z.infer<typeof MeetingHighlightSchema>;
 export const SpeakerNameMapSchema = z.record(z.string(), z.string());
 export type SpeakerNameMap = z.infer<typeof SpeakerNameMapSchema>;
 
+export const SPEAKER_KEY_REGEX = /^Speaker \d+$/;
+
+function isDevanagariCodePoint(cp: number): boolean {
+  return cp >= 0x0900 && cp <= 0x097f;
+}
+
+/**
+ * Strips C0/DEL control chars, Unicode Bidi overrides/isolates, BOM/ZWSP,
+ * and stray ZWNJ/ZWJ outside Devanagari words, then collapses whitespace and trims.
+ */
+export function sanitizeSingleLineInput(raw: string): string {
+  // Replace whitespace-like control chars (\t, \n, \r, \v, \f) with spaces first
+  // so words separated by newlines don't concatenate.
+  const pre = raw.replace(/[\t\n\r\v\f]/g, " ");
+  const chars = Array.from(pre);
+  const kept: string[] = [];
+
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    const cp = ch.codePointAt(0)!;
+
+    // Strip C0 (0x0000..0x001F) and DEL (0x007F) and C1 (0x0080..0x009F)
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
+      continue;
+    }
+
+    // Strip Bidi overrides/isolates/marks and BOM/ZWSP
+    if (
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      cp === 0x061c ||
+      cp === 0xfeff ||
+      cp === 0x200b
+    ) {
+      continue;
+    }
+
+    // Keep ZWNJ (0x200C) and ZWJ (0x200D) only when strictly inside Devanagari words.
+    if (cp === 0x200c || cp === 0x200d) {
+      const prevCp = i > 0 ? chars[i - 1]!.codePointAt(0)! : -1;
+      const nextCp = i + 1 < chars.length ? chars[i + 1]!.codePointAt(0)! : -1;
+      if (isDevanagariCodePoint(prevCp) && isDevanagariCodePoint(nextCp)) {
+        kept.push(ch);
+      }
+      continue;
+    }
+
+    kept.push(ch);
+  }
+
+  return kept.join("").replace(/\s+/g, " ").trim();
+}
+
 export const MeetingSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   status: MeetingStatusSchema,
   source: MeetingSourceSchema,
+  isDemo: z.boolean().default(false),
   language: z.string().min(1),
   consentAt: z.string().min(1),
   startedAt: z.string().min(1),
@@ -99,6 +155,7 @@ export const CreateMeetingBodySchema = z
     consent: z.literal(true),
     source: MeetingSourceSchema,
     language: z.string().trim().min(1).default("en"),
+    demo: z.boolean().default(false),
   })
   .strict();
 export type CreateMeetingBody = z.infer<typeof CreateMeetingBodySchema>;
@@ -123,10 +180,62 @@ export const ShareTokenParamsSchema = z.object({
 });
 export type ShareTokenParams = z.infer<typeof ShareTokenParamsSchema>;
 
+export const SpeakerDisplayNameInputSchema = z
+  .string()
+  .transform(sanitizeSingleLineInput)
+  .pipe(
+    z
+      .string()
+      .min(1, "Speaker name must be 1 to 50 characters")
+      .max(50, "Speaker name must be 1 to 50 characters"),
+  );
+
 export const UpdateMeetingBodySchema = z
   .object({
-    title: z.string().trim().min(1).optional(),
-    speakerNames: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
+    title: z
+      .string()
+      .transform(sanitizeSingleLineInput)
+      .pipe(
+        z
+          .string()
+          .min(1, "Title must be 1 to 120 characters")
+          .max(120, "Title must be 1 to 120 characters"),
+      )
+      .optional(),
+    speakerNames: z
+      .record(
+        z.string().regex(SPEAKER_KEY_REGEX, "Speaker key must match 'Speaker N'"),
+        z.union([SpeakerDisplayNameInputSchema, z.null()]),
+      )
+      .superRefine((val, ctx) => {
+        const keys = Object.getOwnPropertyNames(val);
+        const seenNames = new Map<string, string>();
+        for (const key of keys) {
+          if (!SPEAKER_KEY_REGEX.test(key)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [key],
+              message: "Speaker key must match 'Speaker N'",
+            });
+            continue;
+          }
+          const display = val[key];
+          if (typeof display === "string") {
+            const normalized = display.toLowerCase();
+            const prevKey = seenNames.get(normalized);
+            if (prevKey && prevKey !== key) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: [key],
+                message: `Duplicate speaker name "${display}"`,
+              });
+            } else {
+              seenNames.set(normalized, key);
+            }
+          }
+        }
+      })
+      .optional(),
   })
   .strict()
   .refine((val) => val.title !== undefined || val.speakerNames !== undefined, {
@@ -183,6 +292,7 @@ export const SharedMeetingViewSchema = z.object({
   title: z.string().min(1),
   status: MeetingStatusSchema,
   source: MeetingSourceSchema,
+  isDemo: z.boolean().default(false),
   language: z.string().min(1),
   startedAt: z.string().min(1),
   endedAt: z.string().nullable(),
@@ -196,8 +306,15 @@ export const SharedMeetingViewSchema = z.object({
 });
 export type SharedMeetingView = z.infer<typeof SharedMeetingViewSchema>;
 
+export const HealthProvidersSchema = z.object({
+  stt: z.string().min(1),
+  llm: z.string().min(1),
+});
+export type HealthProviders = z.infer<typeof HealthProvidersSchema>;
+
 export const HealthResponseSchema = z.object({
   status: z.literal("ok"),
+  providers: HealthProvidersSchema,
 });
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 

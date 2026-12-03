@@ -1,5 +1,11 @@
-import type { MeetingSource } from "@vinxa/shared";
-export { formatDurationHuman, formatSourceLabel, formatTimestampMmSs } from "@vinxa/shared";
+import type { HealthProviders, MeetingSource } from "@vinxa/shared";
+export {
+  formatDurationHuman,
+  formatMeetingSourceDisplay,
+  formatSourceLabel,
+  formatTimestampMmSs,
+  resolveSpeakerDisplayName,
+} from "@vinxa/shared";
 
 const DEFAULT_API_BASE_URL = "http://localhost:4000";
 
@@ -16,6 +22,29 @@ export function getMeetingWsUrl(meetingId: string): string {
   url.search = "";
   url.hash = "";
   return url.toString();
+}
+
+/**
+ * Maps validated health providers into display text and explanatory tooltip without revealing keys/models/endpoints.
+ */
+export function formatProviderBadge(providers: HealthProviders): {
+  label: string;
+  tooltip: string;
+  isMock: boolean;
+} {
+  if (providers.stt === "mock" && providers.llm === "mock") {
+    return {
+      label: "Mock providers",
+      tooltip:
+        "Simulated speech-to-text and notes are active (mock providers). No cloud API keys or external calls are made.",
+      isMock: true,
+    };
+  }
+  return {
+    label: `Live: ${providers.stt} + ${providers.llm}`,
+    tooltip: `Live providers active: STT (${providers.stt}) and LLM (${providers.llm}).`,
+    isMock: false,
+  };
 }
 
 /**

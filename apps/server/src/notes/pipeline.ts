@@ -1,4 +1,9 @@
-import { type MeetingSegment, type NotesOutput, NotesOutputSchema } from "@vinxa/shared";
+import {
+  type Meeting,
+  type MeetingSegment,
+  type NotesOutput,
+  NotesOutputSchema,
+} from "@vinxa/shared";
 import type { MeetingRepository } from "../db/repository.js";
 import type { LlmProvider } from "../providers/llm.js";
 import {
@@ -396,7 +401,7 @@ export async function generateMeetingNotes(
 
 export interface NotesJobManagerOptions {
   repo: MeetingRepository;
-  getLlmProvider: () => LlmProvider;
+  getLlmProvider: (meeting: Pick<Meeting, "isDemo">) => LlmProvider;
   isDbOpen: () => boolean;
   logger?: NotesAttemptLogger;
   maxConcurrency?: number;
@@ -523,7 +528,7 @@ export class NotesJobManager {
         return;
       }
 
-      const llm = this.options.getLlmProvider();
+      const llm = this.options.getLlmProvider(detail);
       const result = await generateMeetingNotes({
         meetingId,
         segments: detail.segments,

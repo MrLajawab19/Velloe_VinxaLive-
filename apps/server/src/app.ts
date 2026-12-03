@@ -8,7 +8,7 @@ import { openDatabase } from "./db/connection.js";
 import { createMeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
 import { NotesJobManager } from "./notes/pipeline.js";
-import { createLlmProvider, createSttProvider } from "./providers/factory.js";
+import { createResolveProviders, type ResolveProvidersFn } from "./providers/factory.js";
 import type { LlmProvider } from "./providers/llm.js";
 import type { SttProvider } from "./providers/stt.js";
 import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
@@ -17,6 +17,7 @@ import { registerMeetingStreamRoute } from "./ws/stream.js";
 export interface BuildAppOptions {
   db?: Database.Database;
   loggerStream?: Writable;
+  resolveProviders?: ResolveProvidersFn;
   createSttProvider?: (env: ServerEnv) => SttProvider;
   createLlmProvider?: (env: ServerEnv) => LlmProvider;
   notesManager?: NotesJobManager;
@@ -71,12 +72,17 @@ export async function buildApp(
     },
   });
 
-  const llmFactory = options.createLlmProvider ?? createLlmProvider;
+  const resolveProviders =
+    options.resolveProviders ??
+    createResolveProviders(env, {
+      createSttProvider: options.createSttProvider,
+      createLlmProvider: options.createLlmProvider,
+    });
   const notesManager =
     options.notesManager ??
     new NotesJobManager({
       repo,
-      getLlmProvider: () => llmFactory(env),
+      getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
       isDbOpen: () => db.open,
       logger: app.log,
       attemptTimeoutMs: options.notesAttemptTimeoutMs,
@@ -130,7 +136,13 @@ export async function buildApp(
   }
 
   app.get("/api/health", async (): Promise<HealthResponse> => {
-    return { status: "ok" };
+    return {
+      status: "ok",
+      providers: {
+        stt: env.STT_PROVIDER,
+        llm: env.LLM_PROVIDER,
+      },
+    };
   });
 
   let isStreamActive = (_meetingId: string) => false;
@@ -142,7 +154,7 @@ export async function buildApp(
   });
   const streamHandle = registerMeetingStreamRoute(app, repo, {
     env,
-    createSttProvider: options.createSttProvider ?? createSttProvider,
+    resolveProviders,
     notesManager,
     ...(options.sttBackoffMs ? { sttBackoffMs: options.sttBackoffMs } : {}),
     ...(options.sttMaxBufferBytes ? { sttMaxBufferBytes: options.sttMaxBufferBytes } : {}),

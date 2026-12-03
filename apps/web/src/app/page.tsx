@@ -2,6 +2,7 @@
 
 import {
   ApiErrorSchema,
+  type HealthProviders,
   HealthResponseSchema,
   ListMeetingsResponseSchema,
   type Meeting,
@@ -11,11 +12,18 @@ import {
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { formatDurationHuman, getApiBaseUrl } from "../lib/format";
+import {
+  formatDurationHuman,
+  formatMeetingSourceDisplay,
+  formatProviderBadge,
+  getApiBaseUrl,
+} from "../lib/format";
 import { normalizeSnippetParts } from "../lib/snippet";
 
 type HealthState =
-  { status: "loading" } | { status: "connected" } | { status: "error"; message: string };
+  | { status: "loading" }
+  | { status: "connected"; providers: HealthProviders }
+  | { status: "error"; message: string };
 
 type MeetingsState =
   | { status: "loading" }
@@ -55,6 +63,10 @@ export default function HomePage() {
   const searchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    document.title = "Meetings — Vinxa Live";
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     const apiBase = getApiBaseUrl();
 
@@ -76,7 +88,7 @@ export default function HomePage() {
               message: "Unexpected health response format",
             });
           } else {
-            setHealth({ status: "connected" });
+            setHealth({ status: "connected", providers: parsed.data.providers });
           }
         }
       } catch (err) {
@@ -246,27 +258,48 @@ export default function HomePage() {
           ? `Search error: ${searchState.message}`
           : "";
 
+  const providerBadge =
+    health.status === "connected" ? formatProviderBadge(health.providers) : null;
+
   return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col px-6 py-10">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto flex min-h-screen max-w-3xl flex-col px-4 py-8 sm:px-6 sm:py-10"
+    >
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-6">
         <div>
           <h1 className="text-3xl font-semibold tracking-tight text-slate-900">Vinxa Live</h1>
           <p className="mt-1 text-sm text-slate-600">Open a tab. Start talking.</p>
         </div>
 
-        <div
-          aria-live="polite"
-          className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium shadow-xs"
-        >
-          {health.status === "loading" && (
-            <span className="text-slate-600">Checking server connection...</span>
+        <div className="flex flex-wrap items-center gap-2">
+          {providerBadge && (
+            <span
+              title={providerBadge.tooltip}
+              className={`rounded-full border px-3 py-1.5 text-xs font-medium shadow-xs ${
+                providerBadge.isMock
+                  ? "border-amber-200 bg-amber-50 text-amber-900"
+                  : "border-sky-200 bg-sky-50 text-sky-900"
+              }`}
+            >
+              {providerBadge.label}
+            </span>
           )}
-          {health.status === "connected" && (
-            <span className="text-emerald-700">Server connected</span>
-          )}
-          {health.status === "error" && (
-            <span className="text-red-700">Error: {health.message}</span>
-          )}
+          <div
+            aria-live="polite"
+            className="rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium shadow-xs"
+          >
+            {health.status === "loading" && (
+              <span className="text-slate-600">Checking server connection...</span>
+            )}
+            {health.status === "connected" && (
+              <span className="text-emerald-700">Server connected</span>
+            )}
+            {health.status === "error" && (
+              <span className="text-red-700">Error: {health.message}</span>
+            )}
+          </div>
         </div>
       </header>
 
@@ -426,14 +459,20 @@ export default function HomePage() {
                         {meeting.title}
                       </p>
                       <p className="mt-0.5 text-xs text-slate-600">
-                        {new Date(meeting.startedAt).toLocaleString()} &middot; {meeting.source}{" "}
-                        &middot; {meeting.language}
+                        {new Date(meeting.startedAt).toLocaleString()} &middot;{" "}
+                        {formatMeetingSourceDisplay(meeting.source, meeting.isDemo)} &middot;{" "}
+                        {meeting.language}
                         {meeting.durationMs !== null
                           ? ` · ${formatDurationHuman(meeting.durationMs)}`
                           : ""}
                       </p>
                     </Link>
-                    <div className="flex shrink-0 items-center gap-2.5">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {meeting.isDemo && (
+                        <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900">
+                          Demo (simulated)
+                        </span>
+                      )}
                       <span
                         className={`rounded-full px-2.5 py-1 text-xs font-medium ${badge.className}`}
                       >

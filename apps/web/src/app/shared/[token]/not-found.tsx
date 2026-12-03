@@ -2,7 +2,11 @@ import Link from "next/link";
 
 export default function SharedNotFoundPage() {
   return (
-    <main className="mx-auto flex min-h-screen max-w-xl flex-col items-center justify-center px-6 py-12 text-center">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto flex min-h-screen max-w-xl flex-col items-center justify-center px-6 py-12 text-center"
+    >
       <div className="w-full rounded-xl border border-slate-200 bg-white p-8 shadow-xs">
         <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">Vinxa Live</p>
         <h1 className="mt-2 text-xl font-semibold text-slate-900">

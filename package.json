@@ -23,7 +23,7 @@
     "sim": "tsx scripts/simulate-stream.ts",
     "check:providers": "tsx scripts/check-providers.ts",
     "measure-latency": "tsx scripts/measure-latency.ts",
-    "seed": "node -e \"console.log('not implemented yet')\""
+    "seed": "tsx scripts/seed.ts"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",

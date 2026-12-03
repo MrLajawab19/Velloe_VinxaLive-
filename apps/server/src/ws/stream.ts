@@ -10,8 +10,9 @@ import type { MeetingRepository } from "../db/repository.js";
 import type { ServerEnv } from "../env.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
 import { isTerminalSttError, scrubSttSecrets } from "../providers/deepgram-stt.js";
+import type { ResolveProvidersFn } from "../providers/factory.js";
 import { ResilientSttSession } from "../providers/resilient-stt.js";
-import type { SttProvider, SttSession } from "../providers/stt.js";
+import type { SttSession } from "../providers/stt.js";
 import { sendApiError } from "../routes/meetings.js";
 
 const MAX_AUDIO_FRAME_BYTES = 64 * 1024;
@@ -66,7 +67,7 @@ function sendWs(
 
 export interface StreamRouteOptions {
   env: ServerEnv;
-  createSttProvider: (env: ServerEnv) => SttProvider;
+  resolveProviders: ResolveProvidersFn;
   notesManager: NotesJobManager;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
@@ -394,7 +395,7 @@ export function registerMeetingStreamRoute(
           app.log.info({ meetingId, state: "connecting", language: msg.language }, "Starting STT");
 
           try {
-            const sttProvider = options.createSttProvider(options.env);
+            const sttProvider = options.resolveProviders(existing).stt();
             const resilient = new ResilientSttSession(sttProvider, {
               language: msg.language,
               ...(options.sttBackoffMs ? { backoffMs: options.sttBackoffMs } : {}),

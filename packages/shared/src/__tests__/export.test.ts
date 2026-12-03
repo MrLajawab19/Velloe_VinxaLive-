@@ -2,11 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   buildMeetingMarkdown,
   formatDurationHuman,
+  formatMeetingSourceDisplay,
   neutralizeMarkdownText,
   parseContentDispositionFilename,
   sanitizeExportFilename,
 } from "../export.js";
-import type { MeetingDetail } from "../meeting.js";
+import {
+  sanitizeSingleLineInput,
+  UpdateMeetingBodySchema,
+  type MeetingDetail,
+} from "../meeting.js";
 
 function makeSampleMeeting(overrides: Partial<MeetingDetail> = {}): MeetingDetail {
   return {
@@ -14,6 +19,7 @@ function makeSampleMeeting(overrides: Partial<MeetingDetail> = {}): MeetingDetai
     title: "Weekly Product Sync",
     status: "done",
     source: "both",
+    isDemo: false,
     language: "en",
     consentAt: "2026-12-03T10:00:00.000Z",
     startedAt: "2026-12-03T10:00:05.000Z",
@@ -155,5 +161,56 @@ describe("Export helpers", () => {
     expect(md).toContain("## Action items\n\nNotes unavailable.");
     expect(md).toContain("**[00:00] Priya:** Welcome everyone to the sync.");
     expect(md).toContain("**[01:05] Speaker 2:** Release checklist is ready.");
+  });
+
+  it("marks demo meetings clearly and never shows Microphone, Browser tab, or Mic + Tab", () => {
+    const demoMeeting = makeSampleMeeting({
+      source: "mic",
+      isDemo: true,
+    });
+
+    expect(formatMeetingSourceDisplay("mic", true)).toBe("Simulated");
+    expect(formatMeetingSourceDisplay("tab", true)).toBe("Simulated");
+    expect(formatMeetingSourceDisplay("both", true)).toBe("Simulated");
+
+    const md = buildMeetingMarkdown(demoMeeting);
+    expect(md.startsWith("Demo recording (simulated conversation)\n")).toBe(true);
+    expect(md).toContain("- **Source:** Simulated");
+    expect(md).not.toContain("Microphone");
+    expect(md).not.toContain("Browser tab");
+    expect(md).not.toContain("Mic + Tab");
+  });
+
+  it("maps Speaker N action item owners and neutralizes Markdown/HTML in speaker display names", () => {
+    const meeting = makeSampleMeeting({
+      speakerNames: {
+        "Speaker 1": "*Alice* <script>alert(1)</script> [lead]",
+      },
+      actionItems: [
+        { id: "a-1", meetingId: "m-1", text: "Deploy release", owner: "Speaker 1", due: null },
+      ],
+    });
+
+    const md = buildMeetingMarkdown(meeting);
+    expect(md).toContain(
+      "- [ ] Deploy release (\\*Alice\\* \\<script\\>alert(1)\\</script\\> \\[lead\\])",
+    );
+    expect(md).toContain("**[00:00] \\*Alice\\* \\<script\\>alert(1)\\</script\\> \\[lead\\]:**");
+    expect(md).not.toContain("<script>");
+  });
+
+  it("strips control chars, Bidi overrides, BOM/ZWSP, and stray ZWNJ/ZWJ while keeping Devanagari joiners", () => {
+    expect(sanitizeSingleLineInput("  Alice\u202E\u2066\uFEFF\u200B\u0007\u200D  ")).toBe("Alice");
+    expect(sanitizeSingleLineInput("क्\u200Dष और अ\u200Cर")).toBe("क्\u200Dष और अ\u200Cर");
+
+    const parsedProto = UpdateMeetingBodySchema.safeParse({
+      speakerNames: JSON.parse('{"constructor": "Alice"}'),
+    });
+    expect(parsedProto.success).toBe(false);
+
+    const parsedNullReset = UpdateMeetingBodySchema.safeParse({
+      speakerNames: { "Speaker 1": null },
+    });
+    expect(parsedNullReset.success).toBe(true);
   });
 });

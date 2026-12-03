@@ -106,8 +106,10 @@ describe("Meetings & share REST API", () => {
   });
 
   it("supports list (newest first), detail, and strict PATCH updates", async () => {
-    const { env } = makeTestHarness();
-    const app = await buildApp(env);
+    const { dbPath, audioDir, env } = makeTestHarness();
+    const db = openDatabase(dbPath);
+    const repo = createMeetingRepository(db, { audioDir });
+    const app = await buildApp(env, { db });
 
     try {
       const first = await app.inject({
@@ -124,6 +126,23 @@ describe("Meetings & share REST API", () => {
 
       const firstId = (first.json() as { id: string }).id;
       const secondId = (second.json() as { id: string }).id;
+
+      repo.insertSegment({
+        meetingId: firstId,
+        idx: 0,
+        speaker: "Speaker 1",
+        startMs: 0,
+        endMs: 1000,
+        text: "Hello",
+      });
+      repo.insertSegment({
+        meetingId: firstId,
+        idx: 1,
+        speaker: "Speaker 2",
+        startMs: 1100,
+        endMs: 2100,
+        text: "World",
+      });
 
       const listRes = await app.inject({ method: "GET", url: "/api/meetings" });
       expect(listRes.statusCode).toBe(200);
@@ -156,6 +175,7 @@ describe("Meetings & share REST API", () => {
       expect(missingRes.statusCode).toBe(404);
     } finally {
       await app.close();
+      db.close();
     }
   });
 
@@ -654,6 +674,155 @@ describe("Meetings & share REST API", () => {
       });
       expect(afterSearch.statusCode).toBe(200);
       expect(afterSearch.json().results).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("supports demo flag, title updates with FTS re-index, and safe speaker renames across responses & exports", async () => {
+    const { dbPath, audioDir, env } = makeTestHarness();
+    const db = openDatabase(dbPath);
+    const repo = createMeetingRepository(db, { audioDir });
+
+    const created = repo.createMeeting({
+      source: "mic",
+      language: "en",
+      title: "Initial Phase 6 Sync",
+      isDemo: true,
+    });
+    repo.insertSegment({
+      meetingId: created.id,
+      idx: 0,
+      speaker: "Speaker 1",
+      startMs: 0,
+      endMs: 2500,
+      text: "Opening checklist item",
+    });
+    repo.insertSegment({
+      meetingId: created.id,
+      idx: 1,
+      speaker: "Speaker 2",
+      startMs: 3000,
+      endMs: 5500,
+      text: "Confirmed deploy target",
+    });
+    repo.setNotes(created.id, {
+      title: "Initial Phase 6 Sync",
+      summary: "Speaker 1 and Speaker 2 confirmed deploy target.",
+      decisions: ["Deploy Friday"],
+      actionItems: [{ text: "Send notes", owner: "Speaker 1" }],
+      status: "done",
+    });
+    const token = repo.createShareToken(created.id);
+    db.close();
+
+    const app = await buildApp(env);
+    try {
+      // Demo flag exposed on create, list, detail, and shared view
+      const postDemo = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic", demo: true },
+      });
+      expect(postDemo.statusCode).toBe(201);
+      const createdApiId = postDemo.json().id as string;
+      const apiDetail = await app.inject({
+        method: "GET",
+        url: `/api/meetings/${createdApiId}`,
+      });
+      expect(apiDetail.json().isDemo).toBe(true);
+
+      const listRes = await app.inject({ method: "GET", url: "/api/meetings" });
+      expect(listRes.statusCode).toBe(200);
+      expect(listRes.json().meetings.find((m: { id: string }) => m.id === created.id).isDemo).toBe(
+        true,
+      );
+
+      const sharedBefore = await app.inject({ method: "GET", url: `/api/shared/${token}` });
+      expect(sharedBefore.statusCode).toBe(200);
+      expect(sharedBefore.json().isDemo).toBe(true);
+
+      // Update title with sanitization + FTS update
+      const renameTitle = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { title: "  \u202ERenamed Phase6 Boardroom\u200B  " },
+      });
+      expect(renameTitle.statusCode).toBe(200);
+      expect(renameTitle.json().title).toBe("Renamed Phase6 Boardroom");
+
+      const searchNew = await app.inject({
+        method: "GET",
+        url: "/api/search?q=Boardroom",
+      });
+      expect(searchNew.statusCode).toBe(200);
+      expect(searchNew.json().results).toHaveLength(1);
+
+      // Reject prototype-pollution keys, unknown speakers, conflicts, and empty titles
+      const protoRes = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: JSON.parse('{"speakerNames":{"constructor":"Bad","__proto__":"Bad"}}'),
+      });
+      expect(protoRes.statusCode).toBe(400);
+
+      const unknownSpeakerRes = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { speakerNames: { "Speaker 99": "Ghost" } },
+      });
+      expect(unknownSpeakerRes.statusCode).toBe(400);
+
+      const conflictDefaultRes = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { speakerNames: { "Speaker 1": "speaker 2" } },
+      });
+      expect(conflictDefaultRes.statusCode).toBe(400);
+
+      const emptyTitleRes = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { title: "\u202E\u200B  " },
+      });
+      expect(emptyTitleRes.statusCode).toBe(400);
+
+      // Rename Speaker 1 -> "Alice *Lead*" and verify duplicate check against Alice
+      const renameSpk = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { speakerNames: { "Speaker 1": "Alice *Lead*" } },
+      });
+      expect(renameSpk.statusCode).toBe(200);
+      expect(renameSpk.json().speakerNames).toEqual({ "Speaker 1": "Alice *Lead*" });
+
+      const dupCaseRes = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { speakerNames: { "Speaker 2": "alice *lead*" } },
+      });
+      expect(dupCaseRes.statusCode).toBe(400);
+
+      // Markdown export reflects Demo source ("Simulated"), renamed speaker in transcript & action item owner
+      const mdRes = await app.inject({
+        method: "GET",
+        url: `/api/meetings/${created.id}/export.md`,
+      });
+      expect(mdRes.statusCode).toBe(200);
+      expect(mdRes.body.startsWith("Demo recording (simulated conversation)\n")).toBe(true);
+      expect(mdRes.body).toContain("- **Source:** Simulated");
+      expect(mdRes.body).not.toContain("Microphone");
+      expect(mdRes.body).toContain("- [ ] Send notes (Alice \\*Lead\\*)");
+      expect(mdRes.body).toContain("**[00:00] Alice \\*Lead\\*:** Opening checklist item");
+
+      // Null resets custom speaker name back to default
+      const resetRes = await app.inject({
+        method: "PATCH",
+        url: `/api/meetings/${created.id}`,
+        payload: { speakerNames: { "Speaker 1": null } },
+      });
+      expect(resetRes.statusCode).toBe(200);
+      expect(resetRes.json().speakerNames).toEqual({});
     } finally {
       await app.close();
     }

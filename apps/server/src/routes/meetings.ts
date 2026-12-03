@@ -10,7 +10,7 @@ import {
 } from "@vinxa/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodError } from "zod";
-import type { MeetingRepository } from "../db/repository.js";
+import { type MeetingRepository, MeetingValidationError } from "../db/repository.js";
 import { generateMeetingPdfBuffer } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
 
@@ -63,6 +63,7 @@ export function registerMeetingRoutes(
     const meeting = repo.createMeeting({
       source: parsed.data.source,
       language: parsed.data.language,
+      isDemo: parsed.data.demo,
     });
     return reply.code(201).send({ id: meeting.id });
   });
@@ -97,12 +98,19 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(body.error));
     }
 
-    const updated = repo.updateMeeting(params.data.id, body.data);
-    if (!updated) {
-      return sendApiError(reply, 404, "not_found", "Meeting not found");
-    }
+    try {
+      const updated = repo.updateMeeting(params.data.id, body.data);
+      if (!updated) {
+        return sendApiError(reply, 404, "not_found", "Meeting not found");
+      }
 
-    return updated;
+      return updated;
+    } catch (err) {
+      if (err instanceof MeetingValidationError) {
+        return sendApiError(reply, 400, "validation_error", err.message);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/meetings/:id/regenerate", async (request, reply) => {

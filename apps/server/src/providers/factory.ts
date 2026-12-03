@@ -1,3 +1,4 @@
+import type { Meeting } from "@vinxa/shared";
 import type { ServerEnv } from "../env.js";
 import { DeepgramSttProvider } from "./deepgram-stt.js";
 import type { LlmProvider } from "./llm.js";
@@ -7,6 +8,42 @@ import { OpenAiLlmProvider } from "./llm-openai.js";
 import { MockLlmProvider } from "./mock-llm.js";
 import { MockSttProvider } from "./mock-stt.js";
 import type { SttProvider } from "./stt.js";
+
+export interface MeetingProviders {
+  stt: () => SttProvider;
+  llm: () => LlmProvider;
+}
+
+export type ResolveProvidersFn = (meeting: Pick<Meeting, "isDemo">) => MeetingProviders;
+
+/**
+ * Returns per-meeting STT and LLM provider factories. Demo meetings always resolve
+ * to MockSttProvider and MockLlmProvider regardless of configured cloud providers.
+ */
+export function createResolveProviders(
+  env: ServerEnv,
+  realFactories: {
+    createSttProvider?: (env: ServerEnv) => SttProvider;
+    createLlmProvider?: (env: ServerEnv) => LlmProvider;
+  } = {},
+): ResolveProvidersFn {
+  const realStt = realFactories.createSttProvider ?? createSttProvider;
+  const realLlm = realFactories.createLlmProvider ?? createLlmProvider;
+
+  return (meeting) => {
+    if (meeting.isDemo) {
+      return {
+        stt: () => new MockSttProvider(),
+        llm: () => new MockLlmProvider(),
+      };
+    }
+
+    return {
+      stt: () => realStt(env),
+      llm: () => realLlm(env),
+    };
+  };
+}
 
 /**
  * Selects the speech-to-text provider from validated server environment variables.

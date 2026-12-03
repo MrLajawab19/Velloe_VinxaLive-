@@ -3,9 +3,10 @@ import path from "node:path";
 import {
   collapseSingleLine,
   formatDurationHuman,
-  formatSourceLabel,
+  formatMeetingSourceDisplay,
   formatTimestampMmSs,
   type MeetingDetail,
+  resolveSpeakerDisplayName,
 } from "@vinxa/shared";
 import PDFDocument from "pdfkit";
 import { REPO_ROOT } from "../env.js";
@@ -337,6 +338,15 @@ export async function generateMeetingPdfBuffer(
     });
   };
 
+  if (meeting.isDemo) {
+    writeStyledRuns("Demo recording (simulated conversation)", {
+      fontSize: 10,
+      bold: true,
+      color: "#b45309",
+      paragraphGap: 4,
+    });
+  }
+
   // Document title
   writeStyledRuns(safeTitle, {
     fontSize: 20,
@@ -349,7 +359,7 @@ export async function generateMeetingPdfBuffer(
   const metadataLines = [
     `Date: ${collapseSingleLine(meeting.startedAt)}`,
     `Duration: ${formatDurationHuman(meeting.durationMs)}`,
-    `Source: ${formatSourceLabel(meeting.source)}`,
+    `Source: ${formatMeetingSourceDisplay(meeting.source, meeting.isDemo)}`,
     `Language: ${collapseSingleLine(meeting.language) || "unknown"}`,
   ];
   for (const meta of metadataLines) {
@@ -414,7 +424,10 @@ export async function generateMeetingPdfBuffer(
     });
   } else {
     for (const item of meeting.actionItems) {
-      const ownerLabel = item.owner ? collapseSingleLine(item.owner) : "Unassigned";
+      const rawOwner = item.owner
+        ? resolveSpeakerDisplayName(meeting.speakerNames, item.owner)
+        : "";
+      const ownerLabel = rawOwner ? collapseSingleLine(rawOwner) : "Unassigned";
       writeStyledRuns(`[ ] ${item.text} (${ownerLabel || "Unassigned"})`, {
         fontSize: 11,
         color: "#1f2937",
@@ -437,7 +450,8 @@ export async function generateMeetingPdfBuffer(
     for (const seg of meeting.segments) {
       const ts = formatTimestampMmSs(seg.startMs);
       const displaySpeaker =
-        collapseSingleLine(meeting.speakerNames[seg.speaker] ?? seg.speaker) || "Speaker";
+        collapseSingleLine(resolveSpeakerDisplayName(meeting.speakerNames, seg.speaker)) ||
+        "Speaker";
       const lineText = `[${ts}] ${displaySpeaker}: ${seg.text}`;
       writeStyledRuns(lineText, {
         fontSize: 10.5,
