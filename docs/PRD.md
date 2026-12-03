@@ -1,6 +1,6 @@
 # Vinxa Live — Product Requirements Document
 
-**Track:** Vinxa Web (browser-based, zero install) · **Event:** Escape Velocity Hackathon 2.0 (4 Dec 2026) · **Team:** `[Product lead]`, `[Team members]`
+**Track:** Vinxa Web (browser-based, zero install) · **Event:** Escape Velocity Hackathon 2.0 (4 Dec 2026) · **Product Lead:** Ayush Bardhani · **Team Members:** Ayush Bardhani, Kaushal Sharma, Md. Faiz, Wishwa Pratap Chauhan · **Mentor:** Not yet assigned
 
 ## Target User & Problem
 

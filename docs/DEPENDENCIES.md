@@ -2,6 +2,8 @@
 
 Every package installed in the Vinxa Live monorepo and why it exists.
 
+Vinxa Live source code is licensed under the **MIT License** ([LICENSE](../LICENSE), copyright 2026 Ayush Bardhani, Kaushal Sharma, Md. Faiz, Wishwa Pratap Chauhan).
+
 ## Root (`package.json` `devDependencies`)
 
 - `typescript`: Static typechecking and compilation across all TypeScript workspaces.

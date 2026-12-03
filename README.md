@@ -45,6 +45,7 @@ By default, `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` require zero API keys.
    cd vinxa-live
    npm install
    ```
+   The repo's `.npmrc` sets `ignore-scripts=true` so `better-sqlite3` uses its bundled prebuilt binary; if `npm install` fails on your OS, tell us which OS and Node version.
 2. Create a local environment file from `.env.example`:
    - **PowerShell:**
      ```powershell
@@ -176,5 +177,5 @@ Vinxa Live was developed iteratively using an AI coding assistant operating from
 
 ## License
 
-- Repository license: **Pending decision** (`MIT`, `Apache-2.0`, etc. — no root `LICENSE` file added yet).
+- Repository license: **MIT License** (see [LICENSE](LICENSE), copyright 2026 Ayush Bardhani, Kaushal Sharma, Md. Faiz, Wishwa Pratap Chauhan).
 - Third-party bundled assets (`Noto Sans` and `Noto Sans Devanagari` static fonts in `apps/server/assets/fonts/`) are licensed under the **SIL Open Font License 1.1** (`apps/server/assets/fonts/OFL.txt`). Package dependencies are documented in [docs/DEPENDENCIES.md](file:///D:/Velloe/docs/DEPENDENCIES.md).
