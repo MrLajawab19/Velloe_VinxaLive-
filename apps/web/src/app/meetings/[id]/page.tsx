@@ -1,14 +1,22 @@
 "use client";
 
 import {
+  ApiErrorSchema,
+  formatDurationHuman,
+  formatSourceLabel,
   type MeetingDetail,
   MeetingDetailSchema,
+  parseContentDispositionFilename,
   RegenerateMeetingResponseSchema,
+  sanitizeExportFilename,
+  ShareMeetingResponseSchema,
 } from "@vinxa/shared";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ConfirmDialog } from "../../../components/ConfirmDialog";
 import { formatTimestampMmSs, getApiBaseUrl } from "../../../lib/format";
+import { buildOwnerShareUrl } from "../../../lib/snippet";
 
 type DetailState =
   | { status: "loading" }
@@ -33,15 +41,33 @@ function statusBadgeMeta(status: MeetingDetail["status"]): { label: string; clas
 
 export default function MeetingDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const id = params?.id ?? "";
+
   const [state, setState] = useState<DetailState>({ status: "loading" });
   const [pollingTimedOut, setPollingTimedOut] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [toastError, setToastError] = useState<string | null>(null);
+
+  const [exportingFormat, setExportingFormat] = useState<"md" | "pdf" | null>(null);
+
+  const [sharingPending, setSharingPending] = useState(false);
+  const [explicitShareUrl, setExplicitShareUrl] = useState<string | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+  const [revokeDialogOpen, setRevokeDialogOpen] = useState(false);
+  const [revokePending, setRevokePending] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deletePending, setDeletePending] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const pollInFlightRef = useRef(false);
   const pollStartedAtRef = useRef<number | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const shareInputRef = useRef<HTMLInputElement | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   const fetchMeeting = useCallback(
     async (signal?: AbortSignal, resetPollWindow = false): Promise<MeetingDetail | null> => {
@@ -116,6 +142,14 @@ export default function MeetingDetailPage() {
     };
   }, [fetchMeeting, id]);
 
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
   const currentStatus = state.status === "ready" ? state.meeting.status : null;
 
   // Visibility-aware non-overlapping 2-second poll while status is "finalizing".
@@ -149,24 +183,25 @@ export default function MeetingDetailPage() {
         return;
       }
 
-      const delay = immediate ? 0 : POLL_INTERVAL_MS;
-      timer = window.setTimeout(async () => {
+      const runOnce = async () => {
         if (unmounted || document.visibilityState !== "visible") {
           return;
         }
-        const elapsed = Date.now() - (pollStartedAtRef.current ?? Date.now());
-        if (elapsed >= POLL_HARD_STOP_MS) {
-          setPollingTimedOut(true);
-          return;
-        }
-
         const controller = new AbortController();
         activeAbortRef.current = controller;
-        const latest = await fetchMeeting(controller.signal);
-        if (!unmounted && latest?.status === "finalizing") {
+        const updated = await fetchMeeting(controller.signal);
+        if (!unmounted && updated?.status === "finalizing") {
           scheduleOrRun(false);
         }
-      }, delay);
+      };
+
+      if (immediate) {
+        void runOnce();
+      } else {
+        timer = window.setTimeout(() => {
+          void runOnce();
+        }, POLL_INTERVAL_MS);
+      }
     };
 
     const handleVisibility = () => {
@@ -208,8 +243,10 @@ export default function MeetingDetailPage() {
         { method: "POST" },
       );
       if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { message?: string } | null;
-        setActionError(body?.message ?? `Regeneration request failed (status ${res.status}).`);
+        const body = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setActionError(
+          body.success ? body.data.message : `Regeneration request failed (status ${res.status}).`,
+        );
         return;
       }
       const parsed = RegenerateMeetingResponseSchema.safeParse(await res.json());
@@ -227,7 +264,197 @@ export default function MeetingDetailPage() {
     }
   };
 
+  const handleExport = async (ext: "md" | "pdf") => {
+    if (state.status !== "ready" || exportingFormat !== null) {
+      return;
+    }
+    setExportingFormat(ext);
+    setToastError(null);
+    try {
+      const res = await fetch(
+        `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/export.${ext}`,
+        { cache: "no-store" },
+      );
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setToastError(
+          errBody.success
+            ? errBody.data.message
+            : `Export failed (status ${res.status}). Please try again.`,
+        );
+        return;
+      }
+
+      const blob = await res.blob();
+      const fallback = sanitizeExportFilename(state.meeting.title, ext).utf8Filename;
+      const filename = parseContentDispositionFilename(
+        res.headers.get("Content-Disposition"),
+        fallback,
+      );
+
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : "Failed to download export.");
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const handleCreateShareLink = async () => {
+    if (state.status !== "ready" || sharingPending) {
+      return;
+    }
+    setSharingPending(true);
+    setToastError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/share`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setToastError(
+          errBody.success ? errBody.data.message : `Failed to create share link (${res.status}).`,
+        );
+        return;
+      }
+      const parsed = ShareMeetingResponseSchema.safeParse(await res.json());
+      if (!parsed.success) {
+        setToastError("Unexpected share response from server.");
+        return;
+      }
+      const tokenPart = parsed.data.url.split("/shared/")[1] ?? "shared";
+      setExplicitShareUrl(parsed.data.url);
+      setState((prev) =>
+        prev.status === "ready"
+          ? { status: "ready", meeting: { ...prev.meeting, shareToken: tokenPart } }
+          : prev,
+      );
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : "Failed to create share link.");
+    } finally {
+      setSharingPending(false);
+    }
+  };
+
+  const handleCopyShareLink = async (urlToCopy: string) => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(urlToCopy);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied && shareInputRef.current) {
+      shareInputRef.current.focus();
+      shareInputRef.current.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedNotice(true);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedNotice(false);
+      }, 2500);
+    } else {
+      setToastError("Could not copy automatically. Copy the selected link manually.");
+    }
+  };
+
+  const handleConfirmRevoke = async () => {
+    if (revokePending) {
+      return;
+    }
+    setRevokePending(true);
+    setRevokeError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/share`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setRevokeError(
+          errBody.success ? errBody.data.message : `Failed to stop sharing (${res.status}).`,
+        );
+        return;
+      }
+      setExplicitShareUrl(null);
+      setCopiedNotice(false);
+      setState((prev) =>
+        prev.status === "ready"
+          ? { status: "ready", meeting: { ...prev.meeting, shareToken: null } }
+          : prev,
+      );
+      setRevokeDialogOpen(false);
+    } catch (err) {
+      setRevokeError(err instanceof Error ? err.message : "Failed to stop sharing.");
+    } finally {
+      setRevokePending(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (deletePending) {
+      return;
+    }
+    setDeletePending(true);
+    setDeleteError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setDeleteError(
+          errBody.success
+            ? errBody.data.message
+            : `Could not delete meeting (status ${res.status}).`,
+        );
+        return;
+      }
+      setDeleteDialogOpen(false);
+      router.push("/");
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Failed to delete meeting.");
+    } finally {
+      setDeletePending(false);
+    }
+  };
+
   const badge = state.status === "ready" ? statusBadgeMeta(state.meeting.status) : null;
+  const activeShareUrl =
+    state.status === "ready"
+      ? (explicitShareUrl ??
+        (state.meeting.shareToken
+          ? buildOwnerShareUrl(
+              state.meeting.shareToken,
+              typeof window !== "undefined" ? window.location.origin : "http://localhost:3000",
+            )
+          : null))
+      : null;
+
+  const exportDisabled =
+    state.status !== "ready" ||
+    state.meeting.status === "recording" ||
+    state.meeting.status === "finalizing" ||
+    exportingFormat !== null;
 
   return (
     <main className="mx-auto flex min-h-screen max-w-3xl flex-col px-6 py-8">
@@ -245,6 +472,22 @@ export default function MeetingDetailPage() {
           New recording
         </Link>
       </div>
+
+      {toastError && (
+        <div
+          role="alert"
+          className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900 shadow-xs"
+        >
+          <span>{toastError}</span>
+          <button
+            type="button"
+            onClick={() => setToastError(null)}
+            className="shrink-0 rounded px-2 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {state.status === "loading" && (
         <p className="mt-8 text-sm text-slate-600">Loading meeting...</p>
@@ -272,11 +515,98 @@ export default function MeetingDetailPage() {
             </div>
             <p className="mt-1 text-xs text-slate-600">
               Started {new Date(state.meeting.startedAt).toLocaleString()} &middot;{" "}
-              {state.meeting.source} &middot; {state.meeting.language}
+              {formatSourceLabel(state.meeting.source)} &middot; {state.meeting.language}
               {state.meeting.durationMs !== null
-                ? ` · Duration ${formatTimestampMmSs(state.meeting.durationMs)}`
+                ? ` · Duration ${formatDurationHuman(state.meeting.durationMs)}`
                 : ""}
             </p>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={exportDisabled}
+                onClick={() => void handleExport("md")}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {exportingFormat === "md" ? "Exporting Markdown..." : "Export Markdown"}
+              </button>
+              <button
+                type="button"
+                disabled={exportDisabled}
+                onClick={() => void handleExport("pdf")}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {exportingFormat === "pdf" ? "Exporting PDF..." : "Export PDF"}
+              </button>
+
+              {!activeShareUrl && (
+                <button
+                  type="button"
+                  disabled={sharingPending}
+                  onClick={() => void handleCreateShareLink()}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                >
+                  {sharingPending ? "Creating link..." : "Share"}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteError(null);
+                  setDeleteDialogOpen(true);
+                }}
+                className="ml-auto rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600"
+              >
+                Delete
+              </button>
+            </div>
+
+            {activeShareUrl && (
+              <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    htmlFor="share-link-input"
+                    className="text-xs font-semibold text-slate-700"
+                  >
+                    Shareable link (read-only)
+                  </label>
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <input
+                      ref={shareInputRef}
+                      id="share-link-input"
+                      type="text"
+                      readOnly
+                      value={activeShareUrl}
+                      className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyShareLink(activeShareUrl)}
+                      className="shrink-0 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
+                    >
+                      Copy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRevokeError(null);
+                        setRevokeDialogOpen(true);
+                      }}
+                      className="shrink-0 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:border-red-300 hover:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600"
+                    >
+                      Stop sharing
+                    </button>
+                  </div>
+                </div>
+                <div
+                  aria-live="polite"
+                  className="mt-1 min-h-[1rem] text-xs font-medium text-emerald-700"
+                >
+                  {copiedNotice ? "Copied" : ""}
+                </div>
+              </div>
+            )}
           </header>
 
           {actionError && (
@@ -334,7 +664,8 @@ export default function MeetingDetailPage() {
               <div>
                 <p className="text-sm font-semibold">Notes generation failed</p>
                 <p className="mt-1 text-xs text-red-800">
-                  Your full transcript is saved below. You can retry generating notes now.
+                  Your full transcript is saved below. You can retry generating notes now or export
+                  the transcript as-is.
                 </p>
               </div>
               <button
@@ -457,6 +788,38 @@ export default function MeetingDetailPage() {
           </section>
         </article>
       )}
+
+      <ConfirmDialog
+        open={revokeDialogOpen}
+        title="Stop sharing this meeting?"
+        description="Anyone with the link will lose access immediately. Existing links will stop working."
+        confirmLabel="Stop sharing"
+        pending={revokePending}
+        error={revokeError}
+        onConfirm={handleConfirmRevoke}
+        onCancel={() => {
+          if (!revokePending) {
+            setRevokeError(null);
+            setRevokeDialogOpen(false);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={deleteDialogOpen}
+        title="Permanently delete meeting?"
+        description="This permanently deletes the meeting, its full transcript, AI notes (summary, decisions, action items), search index entries, share link, and any stored audio file. This action cannot be undone."
+        confirmLabel="Delete permanently"
+        pending={deletePending}
+        error={deleteError}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => {
+          if (!deletePending) {
+            setDeleteError(null);
+            setDeleteDialogOpen(false);
+          }
+        }}
+      />
     </main>
   );
 }

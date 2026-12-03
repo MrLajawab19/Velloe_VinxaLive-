@@ -2,7 +2,7 @@
 
 Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 
-> Phase 4: live transcription (mic + tab + mixed), auto-reconnect, and asynchronous structured meeting notes generation with non-destructive regeneration.
+> Phase 5: full-text search with highlighted snippets, Markdown and Unicode PDF exports, read-only share pages, and hard-delete safety.
 
 ## Prerequisites
 
@@ -44,11 +44,30 @@ npm run dev
 - Server health check: `http://localhost:4000/api/health` → `{"status":"ok"}`
 - Web app: `http://localhost:3000` (displays `Server connected` when the API is reachable)
 
+## Sharing & Same-Wi-Fi LAN Demo Setup
+
+By default `PUBLIC_BASE_URL=http://localhost:3000` generates links that only resolve on the same machine. To share read-only notes with another device (phone or judge laptop) on the same Wi-Fi network, or via a tunnel/hosted URL:
+
+1. Find your machine's LAN IP address (for example `192.168.1.42`) or hosted HTTPS domain.
+2. Set both `WEB_ORIGIN` and `PUBLIC_BASE_URL` (and `NEXT_PUBLIC_API_URL` if viewers/tabs load from another origin, though `/shared/[token]` fetches server-side via `API_INTERNAL_URL`) in `.env`:
+   ```env
+   WEB_ORIGIN=http://192.168.1.42:3000
+   PUBLIC_BASE_URL=http://192.168.1.42:3000
+   API_INTERNAL_URL=http://127.0.0.1:4000
+   ```
+3. Start the apps bound to `0.0.0.0`:
+   ```bash
+   npm run dev:lan
+   ```
+
+> **Secure context note:** Browsers require a secure context (`http://localhost` or `https://...`) for `navigator.mediaDevices.getUserMedia` / `getDisplayMedia`. Perform live recording on `http://localhost:3000` (or behind an HTTPS tunnel), while the **read-only `/shared/[token]` page** works cleanly over plain LAN HTTP on any device on the same Wi-Fi.
+
 ## Workspace Scripts
 
 | Script                    | Description                                                             |
 | ------------------------- | ----------------------------------------------------------------------- |
 | `npm run dev`             | Build `@vinxa/shared` and start server + web in watch mode              |
+| `npm run dev:lan`         | Build `@vinxa/shared` and bind server + web on `0.0.0.0` for LAN access |
 | `npm run typecheck`       | Typecheck `packages/shared`, `apps/server`, and `apps/web`              |
 | `npm run lint`            | Run ESLint across the monorepo                                          |
 | `npm test`                | Run Vitest across all workspace projects                                |

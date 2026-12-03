@@ -10,6 +10,8 @@
   "scripts": {
     "predev": "npm run build -w packages/shared",
     "dev": "concurrently --names server,web --prefix-colors cyan,green \"npm run dev -w apps/server\" \"npm run dev -w apps/web\"",
+    "predev:lan": "npm run build -w packages/shared",
+    "dev:lan": "concurrently --names server,web --prefix-colors cyan,green \"npm run dev -w apps/server\" \"npm run dev:lan -w apps/web\"",
     "pretypecheck": "npm run build -w packages/shared",
     "typecheck": "npm run typecheck -w packages/shared && npm run typecheck -w apps/server && npm run typecheck -w apps/web",
     "lint": "eslint .",

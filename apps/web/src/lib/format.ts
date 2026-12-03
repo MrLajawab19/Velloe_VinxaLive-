@@ -1,4 +1,5 @@
 import type { MeetingSource } from "@vinxa/shared";
+export { formatDurationHuman, formatSourceLabel, formatTimestampMmSs } from "@vinxa/shared";
 
 const DEFAULT_API_BASE_URL = "http://localhost:4000";
 
@@ -15,17 +16,6 @@ export function getMeetingWsUrl(meetingId: string): string {
   url.search = "";
   url.hash = "";
   return url.toString();
-}
-
-/**
- * Formats a millisecond offset or elapsed duration as mm:ss.
- */
-export function formatTimestampMmSs(ms: number): string {
-  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
-  const totalSeconds = Math.floor(safeMs / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 /**

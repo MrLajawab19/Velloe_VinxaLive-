@@ -627,4 +627,46 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       db.close();
     }
   });
+
+  it("rejects DELETE /api/meetings/:id with 409 while a live WebSocket stream is active and allows delete once stopped", async () => {
+    const { env } = createTempHarness();
+    const app = await buildApp(env, {
+      createSttProvider: () => new MockSttProvider({ wordDelayMs: 5, utteranceGapMs: 10 }),
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const wsBase = address.replace("http://", "ws://");
+
+      const createRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic" },
+      });
+      const { id } = createRes.json() as { id: string };
+
+      const client = await openWsClient(`${wsBase}/ws/meetings/${id}/stream`);
+      client.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "live");
+
+      const blockedDelete = await app.inject({
+        method: "DELETE",
+        url: `/api/meetings/${id}`,
+      });
+      expect(blockedDelete.statusCode).toBe(409);
+      expect(blockedDelete.json().error).toBe("active_stream");
+
+      client.ws.send(JSON.stringify({ type: "stop" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "done");
+      await client.waitForClose();
+
+      const okDelete = await app.inject({
+        method: "DELETE",
+        url: `/api/meetings/${id}`,
+      });
+      expect(okDelete.statusCode).toBe(204);
+    } finally {
+      await app.close();
+    }
+  });
 });

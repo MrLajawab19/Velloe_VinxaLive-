@@ -195,4 +195,49 @@ describe("SQLite database & repository", () => {
       db.close();
     }
   });
+
+  it("ignores setNotes and indexMeeting atomically if the meeting was already hard-deleted", async () => {
+    const { dbPath, audioDir } = makeTempEnv();
+    const db = openDatabase(dbPath);
+
+    try {
+      const repo = createMeetingRepository(db, { audioDir });
+      const meeting = repo.createMeeting({
+        source: "mic",
+        language: "en",
+        title: "RaceTargetMeeting",
+      });
+      repo.insertSegment({
+        meetingId: meeting.id,
+        idx: 0,
+        speaker: "Speaker 1",
+        startMs: 0,
+        endMs: 1000,
+        text: "Temporary text before hard delete",
+      });
+      expect(await repo.hardDeleteMeeting(meeting.id)).toBe(true);
+
+      // Post-delete race: neither setNotes nor indexMeeting may recreate rows or FTS entries.
+      const res = repo.setNotes(meeting.id, {
+        title: "ResurrectedRaceTitle",
+        summary: "Resurrected summary",
+        decisions: ["Ghost decision"],
+        actionItems: [{ text: "Ghost action", owner: "Speaker 1" }],
+      });
+      expect(res).toBeNull();
+      repo.indexMeeting(meeting.id);
+
+      expect(repo.getMeeting(meeting.id)).toBeNull();
+      expect(repo.searchMeetings("ResurrectedRaceTitle")).toEqual([]);
+      for (const table of ["meetings", "decisions", "action_items", "search_idx"]) {
+        const col = table === "meetings" ? "id" : "meeting_id";
+        const row = db
+          .prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${col} = ?`)
+          .get(meeting.id) as { cnt: number };
+        expect(row.cnt).toBe(0);
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

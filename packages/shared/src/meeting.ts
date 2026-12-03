@@ -145,6 +145,39 @@ export const RegenerateMeetingResponseSchema = z.object({
 });
 export type RegenerateMeetingResponse = z.infer<typeof RegenerateMeetingResponseSchema>;
 
+export const SearchQuerySchema = z.object({
+  q: z
+    .string()
+    .trim()
+    .min(2, "Search query must be at least 2 characters")
+    .max(200, "Search query must be at most 200 characters"),
+  limit: z.preprocess(
+    (val) => (val === "" || val === undefined ? undefined : val),
+    z.coerce.number().int().min(1).max(50).default(20),
+  ),
+});
+export type SearchQuery = z.infer<typeof SearchQuerySchema>;
+
+export const SearchSnippetPartSchema = z.object({
+  text: z.string(),
+  match: z.boolean(),
+});
+export type SearchSnippetPart = z.infer<typeof SearchSnippetPartSchema>;
+
+export const SearchResultItemSchema = z.object({
+  meetingId: z.string().min(1),
+  title: z.string().min(1),
+  createdAt: z.string().min(1),
+  status: MeetingStatusSchema,
+  snippet: z.array(SearchSnippetPartSchema),
+});
+export type SearchResultItem = z.infer<typeof SearchResultItemSchema>;
+
+export const SearchResponseSchema = z.object({
+  results: z.array(SearchResultItemSchema),
+});
+export type SearchResponse = z.infer<typeof SearchResponseSchema>;
+
 export const SharedMeetingViewSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),

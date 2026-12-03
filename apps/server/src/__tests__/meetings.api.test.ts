@@ -587,4 +587,75 @@ describe("Meetings & share REST API", () => {
       await app.close();
     }
   });
+
+  it("returns 404 for share link and exports and empty search after DELETE /api/meetings/:id", async () => {
+    const { dbPath, audioDir, env } = makeTestHarness();
+    const db = openDatabase(dbPath);
+    const repo = createMeetingRepository(db, { audioDir });
+
+    const meeting = repo.createMeeting({
+      source: "mic",
+      language: "en",
+      title: "DeleteCascadeCheck",
+    });
+    repo.insertSegment({
+      meetingId: meeting.id,
+      idx: 0,
+      speaker: "Speaker 1",
+      startMs: 0,
+      endMs: 1200,
+      text: "UniqueDeleteCascadeTerm in transcript",
+    });
+    repo.setNotes(meeting.id, {
+      title: "DeleteCascadeCheck",
+      summary: "Notes before delete.",
+      decisions: [],
+      actionItems: [],
+    });
+    const shareToken = repo.createShareToken(meeting.id);
+    db.close();
+
+    const app = await buildApp(env);
+    try {
+      expect(
+        (await app.inject({ method: "GET", url: `/api/shared/${shareToken}` })).statusCode,
+      ).toBe(200);
+      expect(
+        (await app.inject({ method: "GET", url: `/api/meetings/${meeting.id}/export.md` }))
+          .statusCode,
+      ).toBe(200);
+      expect(
+        (await app.inject({ method: "GET", url: `/api/meetings/${meeting.id}/export.pdf` }))
+          .statusCode,
+      ).toBe(200);
+      expect(
+        (await app.inject({ method: "GET", url: "/api/search?q=UniqueDeleteCascadeTerm" })).json()
+          .results,
+      ).toHaveLength(1);
+
+      expect(
+        (await app.inject({ method: "DELETE", url: `/api/meetings/${meeting.id}` })).statusCode,
+      ).toBe(204);
+
+      expect(
+        (await app.inject({ method: "GET", url: `/api/shared/${shareToken}` })).statusCode,
+      ).toBe(404);
+      expect(
+        (await app.inject({ method: "GET", url: `/api/meetings/${meeting.id}/export.md` }))
+          .statusCode,
+      ).toBe(404);
+      expect(
+        (await app.inject({ method: "GET", url: `/api/meetings/${meeting.id}/export.pdf` }))
+          .statusCode,
+      ).toBe(404);
+      const afterSearch = await app.inject({
+        method: "GET",
+        url: "/api/search?q=UniqueDeleteCascadeTerm",
+      });
+      expect(afterSearch.statusCode).toBe(200);
+      expect(afterSearch.json().results).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
 });

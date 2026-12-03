@@ -71,6 +71,10 @@ export interface StreamRouteOptions {
   sttMaxBufferBytes?: number;
 }
 
+export interface StreamRouteHandle {
+  isStreamActive: (meetingId: string) => boolean;
+}
+
 /**
  * Registers the live meeting transcription WebSocket route at /ws/meetings/:id/stream.
  */
@@ -78,7 +82,7 @@ export function registerMeetingStreamRoute(
   app: FastifyInstance,
   repo: MeetingRepository,
   options: StreamRouteOptions,
-): void {
+): StreamRouteHandle {
   const activeStreams = new Set<string>();
   const pendingFinalizations = new Set<Promise<void>>();
 
@@ -417,4 +421,8 @@ export function registerMeetingStreamRoute(
       });
     },
   );
+
+  return {
+    isStreamActive: (meetingId: string) => activeStreams.has(meetingId),
+  };
 }

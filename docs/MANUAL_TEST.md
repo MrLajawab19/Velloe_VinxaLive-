@@ -1,4 +1,4 @@
-# Manual Test Checklist (Phase 2, Phase 3a & Phase 4)
+# Manual Test Checklist (Phases 2, 3a, 4 & 5)
 
 Run the app locally with mock providers:
 
@@ -67,3 +67,22 @@ Verify each item in **desktop Chrome** and **desktop Edge**:
     - Click **Regenerate notes** on a completed meeting (`done`) and confirm it transitions through `"Generating notes..."` back to `"Ready"`.
     - When a meeting is in `notes_failed`, confirm the transcript remains visible alongside a **Retry notes** button.
     - If regeneration fails on a meeting that already had good notes (`lastNotesError !== null`), confirm the warning `"Regeneration failed, showing previous notes."` appears while the previous notes remain intact.
+
+## Phase 5: Library, Search, Export, Share, Delete
+
+16. **Library search & XSS safety:**
+    - On `/`, type a word from a meeting title, summary, transcript segment, decision, or action item into **Search meetings** (at least 2 characters).
+    - Confirm results update after ~250 ms debounce, highlight matches cleanly, and clearing the input restores the Recent meetings list.
+    - Search for a non-existent keyword (`zzzznotfound`) and confirm `"No meetings match"` is displayed.
+17. **Markdown & PDF exports in real viewers:**
+    - On `/meetings/[id]` (for a `done` meeting), click **Export Markdown** and open the downloaded `.md` file in a Markdown viewer/editor; confirm `# Title`, metadata, Summary, Decisions, Action items, and timestamped Transcript appear in order with speaker names.
+    - Click **Export PDF** and open the downloaded `.pdf` file in Adobe Reader / Edge / Chrome PDF viewer; confirm formatting, `"Page X of Y"` footers, and visual glyph/conjunct rendering (including Hindi strings such as `क्ष, ज्ञ, श्री` if present in the meeting).
+    - Verify both Export buttons are disabled while `status` is `"recording"` or `"finalizing"`.
+18. **Share link (private window & LAN phone):**
+    - On `/meetings/[id]`, click **Share**, click **Copy**, and confirm `"Copied"` appears.
+    - Open the copied `/shared/<token>` URL in a browser **Incognito / Private window**; confirm the `"Shared read-only notes"` banner, notes, and transcript render with no Edit, Delete, Share, or Export buttons.
+    - On another device (phone/laptop) on the same Wi-Fi using `npm run dev:lan` with `PUBLIC_BASE_URL` / `WEB_ORIGIN` set to the host's LAN IP (e.g. `http://192.168.1.42:3000`), open the shared URL and confirm it loads read-only notes over plain HTTP.
+    - Click **Stop sharing**, confirm `"Anyone with the link will lose access"`, and reload the private window -> confirm HTTP `404` and `"This link is no longer available"`.
+19. **Permanent Delete confirmation & cleanup:**
+    - On both `/` and `/meetings/[id]`, click **Delete** and verify Cancel is focused by default, Escape closes the dialog and restores focus, and the permanent-loss warning lists transcript, notes, search index, share link, and audio.
+    - Confirm deletion, verify navigation back to `/`, confirm searching for the deleted meeting shows `"No meetings match"`, and confirm any previously created `/shared/<token>` returns `"This link is no longer available"`.

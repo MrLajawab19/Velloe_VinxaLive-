@@ -447,6 +447,20 @@ export class NotesJobManager {
   }
 
   /**
+   * Cancels any pending or active notes generation job for a meeting and invalidates its token
+   * so in-flight work can never write after a meeting is deleted.
+   */
+  cancel(meetingId: string): void {
+    this.activeTokens.delete(meetingId);
+    for (let i = this.pendingQueue.length - 1; i >= 0; i -= 1) {
+      if (this.pendingQueue[i]?.meetingId === meetingId) {
+        this.pendingQueue.splice(i, 1);
+      }
+    }
+    this.activeAborts.get(meetingId)?.abort();
+  }
+
+  /**
    * Stops accepting new jobs, aborts active LLM calls, and waits up to timeoutMs for completion.
    */
   async shutdown(timeoutMs = 10_000): Promise<void> {

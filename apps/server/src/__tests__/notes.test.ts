@@ -865,4 +865,81 @@ describe("Notes generation pipeline & NotesJobManager", () => {
       await app2.close();
     }
   });
+
+  it("cancels in-flight notes generation on DELETE /api/meetings/:id and writes nothing back when LLM resolves later", async () => {
+    const { dbPath, audioDir, env } = createTestEnv();
+    const db = openDatabase(dbPath);
+    const repo = createMeetingRepository(db, { audioDir });
+
+    const target = repo.createMeeting({
+      source: "mic",
+      language: "en",
+      title: "DeleteRaceTitle",
+    });
+    repo.insertSegment({
+      meetingId: target.id,
+      idx: 0,
+      speaker: "Speaker 1",
+      startMs: 0,
+      endMs: 1500,
+      text: "Will be deleted mid-generation",
+    });
+    repo.setStatus(target.id, "notes_failed");
+    db.close();
+
+    let llmStarted = false;
+    let releaseLlm!: () => void;
+
+    const app = await buildApp(env, {
+      createLlmProvider: () => ({
+        name: "fake-slow-delete-race",
+        async generateJson() {
+          llmStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseLlm = resolve;
+          });
+          return {
+            title: "ShouldNeverPersist",
+            summary: "Deleted meeting summary.",
+            decisions: ["Ghost decision"],
+            actionItems: [{ text: "Ghost action", owner: "Speaker 1" }],
+          } as never;
+        },
+        async generateText() {
+          return "";
+        },
+      }),
+    });
+
+    try {
+      const regenRes = await app.inject({
+        method: "POST",
+        url: `/api/meetings/${target.id}/regenerate`,
+      });
+      expect(regenRes.statusCode).toBe(202);
+      await waitUntil(() => llmStarted);
+
+      const delRes = await app.inject({
+        method: "DELETE",
+        url: `/api/meetings/${target.id}`,
+      });
+      expect(delRes.statusCode).toBe(204);
+
+      // Let the slow LLM resolve cleanly after deletion.
+      releaseLlm();
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(
+        (await app.inject({ method: "GET", url: `/api/meetings/${target.id}` })).statusCode,
+      ).toBe(404);
+      const searchRes = await app.inject({
+        method: "GET",
+        url: "/api/search?q=ShouldNeverPersist",
+      });
+      expect(searchRes.statusCode).toBe(200);
+      expect(searchRes.json().results).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -11,6 +11,8 @@ import {
   type MeetingStatus,
   MeetingSourceSchema,
   MeetingStatusSchema,
+  type SearchResultItem,
+  type SearchSnippetPart,
   type SharedMeetingView,
   type SpeakerNameMap,
 } from "@vinxa/shared";
@@ -66,14 +68,12 @@ interface RawSpeakerNameRow {
 interface RawSearchRow {
   meetingId: string;
   title: string;
-  snippet: string;
+  createdAt: string;
+  status: string;
+  rawSnippet: string;
 }
 
-export interface SearchHit {
-  meetingId: string;
-  title: string;
-  snippet: string;
-}
+export type SearchHit = SearchResultItem;
 
 export interface CreateMeetingInput {
   source: MeetingSource;
@@ -155,8 +155,9 @@ function mapActionItemRow(row: RawActionItemRow): ActionItemRecord {
 
 /**
  * Escapes arbitrary user search text into quoted FTS5 terms so operators and punctuation cannot throw.
+ * Applies prefix matching (term*) only to the last token when it has at least 2 characters.
  */
-function buildSafeFtsQuery(rawQuery: string): string | null {
+export function buildSafeFtsQuery(rawQuery: string): string | null {
   const tokens = rawQuery
     .trim()
     .split(/\s+/)
@@ -167,7 +168,62 @@ function buildSafeFtsQuery(rawQuery: string): string | null {
     return null;
   }
 
-  return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(" ");
+  return tokens
+    .map((token, idx) => {
+      const quoted = `"${token.replace(/"/g, '""')}"`;
+      const isLast = idx === tokens.length - 1;
+      return isLast && Array.from(token).length >= 2 ? `${quoted}*` : quoted;
+    })
+    .join(" ");
+}
+
+/**
+ * Splits an FTS5 snippet containing private random open/close markers into plain text parts.
+ */
+export function parseSnippetToParts(
+  rawSnippet: string,
+  openMark: string,
+  closeMark: string,
+): SearchSnippetPart[] {
+  if (!rawSnippet) {
+    return [];
+  }
+
+  const parts: SearchSnippetPart[] = [];
+  let cursor = 0;
+
+  while (cursor < rawSnippet.length) {
+    const openIdx = rawSnippet.indexOf(openMark, cursor);
+    if (openIdx === -1) {
+      const tail = rawSnippet.slice(cursor);
+      if (tail) {
+        parts.push({ text: tail, match: false });
+      }
+      break;
+    }
+
+    if (openIdx > cursor) {
+      parts.push({ text: rawSnippet.slice(cursor, openIdx), match: false });
+    }
+
+    const matchStart = openIdx + openMark.length;
+    const closeIdx = rawSnippet.indexOf(closeMark, matchStart);
+    if (closeIdx === -1) {
+      const remainder = rawSnippet.slice(matchStart);
+      if (remainder) {
+        parts.push({ text: remainder, match: false });
+      }
+      break;
+    }
+
+    const matched = rawSnippet.slice(matchStart, closeIdx);
+    if (matched) {
+      parts.push({ text: matched, match: true });
+    }
+    cursor = closeIdx + closeMark.length;
+  }
+
+  return parts;
 }
 
 /**
@@ -209,7 +265,7 @@ export interface MeetingRepository {
   setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null;
   recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null;
   indexMeeting(meetingId: string): void;
-  searchMeetings(rawQuery: string): SearchHit[];
+  searchMeetings(rawQuery: string, limit?: number): SearchResultItem[];
   createShareToken(meetingId: string): string | null;
   revokeShareToken(meetingId: string): boolean;
   getMeetingByShareToken(token: string): SharedMeetingView | null;
@@ -312,15 +368,14 @@ export function createMeetingRepository(
     SELECT
       s.meeting_id AS meetingId,
       m.title AS title,
-      COALESCE(
-        NULLIF(snippet(search_idx, 3, '<mark>', '</mark>', '...', 16), ''),
-        NULLIF(snippet(search_idx, 2, '<mark>', '</mark>', '...', 16), ''),
-        snippet(search_idx, 1, '<mark>', '</mark>', '...', 16)
-      ) AS snippet
+      m.created_at AS createdAt,
+      m.status AS status,
+      snippet(search_idx, -1, ?, ?, '...', 16) AS rawSnippet
     FROM search_idx s
     JOIN meetings m ON m.id = s.meeting_id
     WHERE search_idx MATCH ?
-    ORDER BY rank
+    ORDER BY bm25(search_idx, 0.0, 10.0, 4.0, 1.0, 3.0, 3.0) ASC, m.created_at DESC
+    LIMIT ?
   `);
 
   const stmtGetShareToken = db.prepare(`
@@ -458,6 +513,10 @@ export function createMeetingRepository(
           for (const [speaker, displayName] of Object.entries(patch.speakerNames)) {
             stmtUpsertSpeakerName.run(id, speaker, displayName);
           }
+        }
+
+        if (patch.title !== undefined) {
+          indexMeetingInternal(id);
         }
 
         const updated = stmtGetMeetingById.get(id) as RawMeetingRow;
@@ -625,13 +684,23 @@ export function createMeetingRepository(
       tx();
     },
 
-    searchMeetings(rawQuery: string): SearchHit[] {
+    searchMeetings(rawQuery: string, limit = 20): SearchResultItem[] {
       const ftsQuery = buildSafeFtsQuery(rawQuery);
       if (!ftsQuery) {
         return [];
       }
-      const rows = stmtSearchFts.all(ftsQuery) as RawSearchRow[];
-      return rows;
+      const nonce = crypto.randomBytes(8).toString("hex");
+      const openMark = `__VX_S_${nonce}__`;
+      const closeMark = `__VX_E_${nonce}__`;
+      const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+      const rows = stmtSearchFts.all(openMark, closeMark, ftsQuery, safeLimit) as RawSearchRow[];
+      return rows.map((row) => ({
+        meetingId: row.meetingId,
+        title: row.title,
+        createdAt: row.createdAt,
+        status: MeetingStatusSchema.parse(row.status),
+        snippet: parseSnippetToParts(row.rawSnippet ?? "", openMark, closeMark),
+      }));
     },
 
     createShareToken(meetingId: string): string | null {

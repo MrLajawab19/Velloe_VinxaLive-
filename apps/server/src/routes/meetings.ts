@@ -1,13 +1,17 @@
 import {
   type ApiError,
+  buildMeetingMarkdown,
   CreateMeetingBodySchema,
   MeetingIdParamsSchema,
+  sanitizeExportFilename,
+  SearchQuerySchema,
   ShareTokenParamsSchema,
   UpdateMeetingBodySchema,
 } from "@vinxa/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodError } from "zod";
 import type { MeetingRepository } from "../db/repository.js";
+import { generateMeetingPdfBuffer } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
 
 function formatZodError(err: ZodError): string {
@@ -35,8 +39,21 @@ export function sendApiError(
 export function registerMeetingRoutes(
   app: FastifyInstance,
   repo: MeetingRepository,
-  options: { publicBaseUrl: string; notesManager: NotesJobManager },
+  options: {
+    publicBaseUrl: string;
+    notesManager: NotesJobManager;
+    isStreamActive?: (meetingId: string) => boolean;
+  },
 ): void {
+  app.get("/api/search", async (request, reply) => {
+    const parsed = SearchQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    const results = repo.searchMeetings(parsed.data.q, parsed.data.limit);
+    return { results };
+  });
   app.post("/api/meetings", async (request, reply) => {
     const parsed = CreateMeetingBodySchema.safeParse(request.body);
     if (!parsed.success) {
@@ -181,13 +198,109 @@ export function registerMeetingRoutes(
     return view;
   });
 
+  app.get("/api/meetings/:id/export.md", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+
+    if (meeting.status === "recording") {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        "Stop recording before exporting this meeting.",
+      );
+    }
+
+    if (meeting.status === "finalizing") {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        "Notes are still being generated. Please try exporting once complete.",
+      );
+    }
+
+    const { contentDisposition } = sanitizeExportFilename(meeting.title, "md");
+    const markdown = buildMeetingMarkdown(meeting);
+
+    reply.header("Content-Type", "text/markdown; charset=utf-8");
+    reply.header("Content-Disposition", contentDisposition);
+    reply.header("Cache-Control", "no-store");
+    reply.header("X-Content-Type-Options", "nosniff");
+    return reply.send(markdown);
+  });
+
+  app.get("/api/meetings/:id/export.pdf", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+
+    if (meeting.status === "recording") {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        "Stop recording before exporting this meeting.",
+      );
+    }
+
+    if (meeting.status === "finalizing") {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        "Notes are still being generated. Please try exporting once complete.",
+      );
+    }
+
+    try {
+      const pdfBuffer = await generateMeetingPdfBuffer(meeting, { logger: app.log });
+      const { contentDisposition } = sanitizeExportFilename(meeting.title, "pdf");
+
+      reply.header("Content-Type", "application/pdf");
+      reply.header("Content-Disposition", contentDisposition);
+      reply.header("Cache-Control", "no-store");
+      reply.header("X-Content-Type-Options", "nosniff");
+      return reply.send(pdfBuffer);
+    } catch (err) {
+      const errorClass = err instanceof Error ? err.name : "Error";
+      app.log.error({ meetingId: meeting.id, errorClass }, "Failed to generate PDF export");
+      return sendApiError(reply, 500, "export_failed", "Could not generate PDF export.");
+    }
+  });
+
   app.delete("/api/meetings/:id", async (request, reply) => {
     const params = MeetingIdParamsSchema.safeParse(request.params);
     if (!params.success) {
       return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
     }
 
-    const deleted = await repo.hardDeleteMeeting(params.data.id);
+    const meetingId = params.data.id;
+    if (options.isStreamActive?.(meetingId)) {
+      return sendApiError(
+        reply,
+        409,
+        "active_stream",
+        "Recording is active for this meeting. Stop recording first before deleting.",
+      );
+    }
+
+    options.notesManager.cancel(meetingId);
+
+    const deleted = await repo.hardDeleteMeeting(meetingId);
     if (!deleted) {
       return sendApiError(reply, 404, "not_found", "Meeting not found");
     }

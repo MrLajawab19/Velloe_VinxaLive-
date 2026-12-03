@@ -110,6 +110,7 @@ export async function buildApp(
   await app.register(cors, {
     origin: [env.WEB_ORIGIN],
     methods: ["GET", "HEAD", "POST", "PATCH", "DELETE", "OPTIONS"],
+    exposedHeaders: ["Content-Disposition"],
   });
 
   await app.register(websocket);
@@ -131,17 +132,21 @@ export async function buildApp(
     return { status: "ok" };
   });
 
+  let isStreamActive = (_meetingId: string) => false;
+
   registerMeetingRoutes(app, repo, {
     publicBaseUrl: env.PUBLIC_BASE_URL,
     notesManager,
+    isStreamActive: (meetingId) => isStreamActive(meetingId),
   });
-  registerMeetingStreamRoute(app, repo, {
+  const streamHandle = registerMeetingStreamRoute(app, repo, {
     env,
     createSttProvider: options.createSttProvider ?? createSttProvider,
     notesManager,
     ...(options.sttBackoffMs ? { sttBackoffMs: options.sttBackoffMs } : {}),
     ...(options.sttMaxBufferBytes ? { sttMaxBufferBytes: options.sttMaxBufferBytes } : {}),
   });
+  isStreamActive = streamHandle.isStreamActive;
 
   // Wait for active WS finalizations (registered above), then drain/abort pending notes jobs up to 10s,
   // and only then close SQLite so running jobs never hit a closed DB.
