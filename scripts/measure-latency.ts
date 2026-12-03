@@ -91,6 +91,28 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function closeWsCleanly(ws: WebSocket): Promise<void> {
+  if (ws.readyState === WebSocket.CLOSED) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = setTimeout(finish, 1000);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    ws.addEventListener("close", finish, { once: true });
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      ws.close(1000, "Latency check complete");
+    }
+  });
+}
+
 function appendLatencyReport(args: {
   timestamp: string;
   provider: string;
@@ -219,31 +241,35 @@ async function main(): Promise<void> {
     resolveDone();
   });
 
-  await livePromise;
+  try {
+    await livePromise;
 
-  if (provider === "mock") {
-    console.warn(
-      'WARNING: STT provider is "mock". Mock replays a fixed timeline unrelated to real audio; lag values reflect fixture offsets rather than live speech latency.',
-    );
-  }
-
-  for (let offset = 0; offset < pcmData.byteLength; offset += CHUNK_BYTES) {
-    if (ws.readyState !== WebSocket.OPEN) {
-      break;
+    if (provider === "mock") {
+      console.warn(
+        'WARNING: STT provider is "mock". Mock replays a fixed timeline unrelated to real audio; lag values reflect fixture offsets rather than live speech latency.',
+      );
     }
-    const end = Math.min(offset + CHUNK_BYTES, pcmData.byteLength);
-    if (firstAudioSentAt === null) {
-      firstAudioSentAt = performance.now();
+
+    for (let offset = 0; offset < pcmData.byteLength; offset += CHUNK_BYTES) {
+      if (ws.readyState !== WebSocket.OPEN) {
+        break;
+      }
+      const end = Math.min(offset + CHUNK_BYTES, pcmData.byteLength);
+      if (firstAudioSentAt === null) {
+        firstAudioSentAt = performance.now();
+      }
+      ws.send(pcmData.subarray(offset, end));
+      await sleep(CHUNK_INTERVAL_MS);
     }
-    ws.send(pcmData.subarray(offset, end));
-    await sleep(CHUNK_INTERVAL_MS);
-  }
 
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "stop" }));
-  }
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "stop" }));
+    }
 
-  await donePromise;
+    await donePromise;
+  } finally {
+    await closeWsCleanly(ws);
+  }
 
   const stats = tracker.snapshot();
   console.log(
@@ -263,5 +289,5 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   console.error(`MEASURE-LATENCY FAIL: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  process.exitCode = 1;
 });

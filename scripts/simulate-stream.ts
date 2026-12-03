@@ -212,24 +212,39 @@ async function main(): Promise<void> {
     resolveDone();
   });
 
-  await livePromise;
+  try {
+    await livePromise;
 
-  // Stream 100 ms PCM16LE chunks in real time.
-  for (let offset = 0; offset < pcmData.byteLength; offset += CHUNK_BYTES) {
-    if (ws.readyState !== WebSocket.OPEN) {
-      break;
+    // Stream 100 ms PCM16LE chunks in real time.
+    for (let offset = 0; offset < pcmData.byteLength; offset += CHUNK_BYTES) {
+      if (ws.readyState !== WebSocket.OPEN) {
+        break;
+      }
+      const end = Math.min(offset + CHUNK_BYTES, pcmData.byteLength);
+      const slice = pcmData.subarray(offset, end);
+      ws.send(slice);
+      await sleep(CHUNK_INTERVAL_MS);
     }
-    const end = Math.min(offset + CHUNK_BYTES, pcmData.byteLength);
-    const slice = pcmData.subarray(offset, end);
-    ws.send(slice);
-    await sleep(CHUNK_INTERVAL_MS);
-  }
 
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "stop" }));
-  }
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "stop" }));
+    }
 
-  await donePromise;
+    await donePromise;
+  } finally {
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      ws.close(1000, "Simulator complete");
+    }
+    if (ws.readyState !== WebSocket.CLOSED) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        if (typeof timer.unref === "function") {
+          timer.unref();
+        }
+        ws.addEventListener("close", () => resolve(), { once: true });
+      });
+    }
+  }
 
   // Poll GET /api/meetings/:id up to 60 seconds until background notes generation finishes.
   const pollDeadline = Date.now() + 60_000;
@@ -294,5 +309,5 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   console.error(`SIM FAIL: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  process.exitCode = 1;
 });

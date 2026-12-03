@@ -11,7 +11,13 @@ import { createMeetingRepository } from "../db/repository.js";
 import { parseEnv } from "../env.js";
 import { AnthropicLlmProvider } from "../providers/llm-anthropic.js";
 import { GeminiLlmProvider } from "../providers/llm-gemini.js";
-import { LlmAuthError, LlmTransientError } from "../providers/llm-http.js";
+import {
+  LlmAuthError,
+  LlmBlockedError,
+  LlmMaxTokensError,
+  LlmResponseError,
+  LlmTransientError,
+} from "../providers/llm-http.js";
 import { OpenAiLlmProvider } from "../providers/llm-openai.js";
 
 const StrictSampleSchema = z.object({
@@ -94,6 +100,8 @@ describe("Cloud LLM adapters (Gemini, OpenAI, Anthropic)", () => {
 
     const genConfig = calls[0]?.body.generationConfig as Record<string, unknown>;
     expect(genConfig.responseMimeType).toBe("application/json");
+    expect(genConfig.maxOutputTokens).toBeGreaterThanOrEqual(2048);
+    expect(genConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
     const serializedSchema = JSON.stringify(genConfig.responseJsonSchema);
     expect(serializedSchema).not.toContain("minLength");
     expect(serializedSchema).not.toContain("maxLength");
@@ -148,6 +156,144 @@ describe("Cloud LLM adapters (Gemini, OpenAI, Anthropic)", () => {
     await expect(
       provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
     ).rejects.toThrow(LlmTransientError);
+  });
+
+  it("handles Gemini thought parts, MAX_TOKENS truncation, empty text, SAFETY/prompt blocks, and HTTP 400 fallback", async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let handler: (attempt: number) => { status: number; body: unknown } = () => ({
+      status: 200,
+      body: {},
+    });
+    let callCount = 0;
+
+    const provider = new GeminiLlmProvider({
+      apiKey: "gem-test-key",
+      model: "gemini-test-model",
+      fetchFn: async (_input, init) => {
+        callCount += 1;
+        sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        const res = handler(callCount);
+        return new Response(JSON.stringify(res.body), {
+          status: res.status,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    // 1. Response containing a thought part plus a valid text part skips the thought part.
+    handler = () => ({
+      status: 200,
+      body: {
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              parts: [
+                { thought: true, text: "{invalid thought json that must be ignored" },
+                {
+                  text: JSON.stringify({
+                    title: "Thought Skipped",
+                    code: "OK",
+                    tags: ["clean"],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      await provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
+    ).toEqual({ title: "Thought Skipped", code: "OK", tags: ["clean"] });
+
+    // 2. MAX_TOKENS truncated response throws distinct LlmMaxTokensError without leaking text.
+    handler = () => ({
+      status: 200,
+      body: {
+        candidates: [
+          {
+            finishReason: "MAX_TOKENS",
+            content: { parts: [{ text: '{"title":"Truncated' }] },
+          },
+        ],
+      },
+    });
+    await expect(
+      provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
+    ).rejects.toThrow(LlmMaxTokensError);
+
+    // 3. Empty-text response throws LlmResponseError cleanly.
+    handler = () => ({
+      status: 200,
+      body: {
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: { parts: [{ thought: true, text: "thinking only" }, { text: "   " }] },
+          },
+        ],
+      },
+    });
+    await expect(
+      provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
+    ).rejects.toThrow(LlmResponseError);
+
+    // 4. SAFETY candidate finishReason or promptFeedback block throws distinct LlmBlockedError.
+    handler = () => ({
+      status: 200,
+      body: {
+        candidates: [{ finishReason: "SAFETY" }],
+      },
+    });
+    await expect(
+      provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
+    ).rejects.toThrow(LlmBlockedError);
+
+    handler = () => ({
+      status: 200,
+      body: {
+        promptFeedback: { blockReason: "PROHIBITED_CONTENT" },
+        candidates: [],
+      },
+    });
+    await expect(
+      provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
+    ).rejects.toThrow(LlmBlockedError);
+
+    // 5. HTTP 400 fallback retries once with plain responseMimeType: "application/json" (no schema/thinkingConfig).
+    const beforeFallbackCount = sentBodies.length;
+    let firstAttempt = true;
+    handler = () => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        return { status: 400, body: { error: "schema rejected" } };
+      }
+      return {
+        status: 200,
+        body: {
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: {
+                parts: [{ text: JSON.stringify({ title: "Recovered", code: "FB", tags: ["ok"] }) }],
+              },
+            },
+          ],
+        },
+      };
+    };
+    expect(
+      await provider.generateJson({ system: "S", user: "U", schema: StrictSampleSchema }),
+    ).toEqual({ title: "Recovered", code: "FB", tags: ["ok"] });
+
+    const fallbackGenConfig = sentBodies[beforeFallbackCount + 1]?.generationConfig as Record<
+      string,
+      unknown
+    >;
+    expect(fallbackGenConfig.responseMimeType).toBe("application/json");
+    expect(fallbackGenConfig.responseJsonSchema).toBeUndefined();
+    expect(fallbackGenConfig.thinkingConfig).toBeUndefined();
   });
 
   it("builds OpenAI strict json_schema request, omits null optional fields, enforces Zod limits, and supports abort/timeout", async () => {

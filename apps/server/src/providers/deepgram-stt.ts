@@ -421,10 +421,23 @@ export class DeepgramSttSession implements SttSession {
 
       try {
         if (this.socket.readyState === WS_CONNECTING || this.socket.readyState === WS_OPEN) {
-          this.socket.close(1000, "Client closed stream");
+          await new Promise<void>((resolve) => {
+            this.resolveSocketClosed = resolve;
+            const timer = setTimeout(
+              () => {
+                this.resolveSocketClosed = null;
+                resolve();
+              },
+              Math.min(this.closeDrainTimeoutMs, 250),
+            );
+            if (typeof timer.unref === "function") {
+              timer.unref();
+            }
+            this.socket.close(1000, "Client closed stream");
+          });
         }
       } catch {
-        // Ignore close errors.
+        this.resolveSocketClosed = null;
       }
 
       if (!this.readySettled) {

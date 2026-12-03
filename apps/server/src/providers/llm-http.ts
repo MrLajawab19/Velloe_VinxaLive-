@@ -33,9 +33,26 @@ export class LlmTransientError extends Error {
 }
 
 export class LlmResponseError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly httpStatus?: number,
+  ) {
     super(message);
     this.name = "LlmResponseError";
+  }
+}
+
+export class LlmMaxTokensError extends LlmResponseError {
+  constructor(message = "LLM output hit maxOutputTokens limit") {
+    super(message);
+    this.name = "LlmMaxTokensError";
+  }
+}
+
+export class LlmBlockedError extends LlmResponseError {
+  constructor(message = "LLM response blocked by content filter") {
+    super(message);
+    this.name = "LlmBlockedError";
   }
 }
 
@@ -237,7 +254,7 @@ export function throwForHttpStatus(status: number, vendor: LlmVendor): never {
   if (status >= 500) {
     throw new LlmTransientError(`${vendor} upstream error (HTTP ${status})`);
   }
-  throw new LlmResponseError(`${vendor} rejected request (HTTP ${status})`);
+  throw new LlmResponseError(`${vendor} rejected request (HTTP ${status})`, status);
 }
 
 /**
