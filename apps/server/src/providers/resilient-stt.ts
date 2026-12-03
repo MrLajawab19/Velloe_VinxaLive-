@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { isTerminalSttError, SttAuthError } from "./deepgram-stt.js";
 import type { SttProvider, SttResult, SttSession } from "./stt.js";
 
 const BYTES_PER_MS = 32; // 16 kHz * 2 bytes/sample * 1 channel = 32,000 bytes/sec
@@ -144,8 +145,12 @@ export class ResilientSttSession implements SttSession {
       this.emitter.emit("final", this.shiftResult(result, true));
     });
 
-    session.on("error", () => {
+    session.on("error", (err: Error) => {
       if (this.innerSession !== session || this.closedByCaller || this.gaveUp) {
+        return;
+      }
+      if (isTerminalSttError(err)) {
+        this.failTerminally(new SttAuthError(err.message), session);
         return;
       }
       this.handleUnexpectedDrop(session);
@@ -271,10 +276,31 @@ export class ResilientSttSession implements SttSession {
         this.reconnectAttempt = 0;
         this.emitter.emit("reconnected");
       }
-    } catch {
+    } catch (err) {
+      if (isTerminalSttError(err)) {
+        this.failTerminally(new SttAuthError(err instanceof Error ? err.message : undefined));
+        return;
+      }
       if (!this.closedByCaller && !this.gaveUp) {
         this.scheduleNextReconnect();
       }
     }
+  }
+
+  private failTerminally(err: Error, deadSession?: SttSession): void {
+    this.gaveUp = true;
+    this.reconnecting = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.buffer = [];
+    this.bufferedBytes = 0;
+    this.innerSession = null;
+    if (deadSession) {
+      void deadSession.close().catch(() => {});
+    }
+    this.emitter.emit("error", err);
+    this.emitter.emit("close");
   }
 }

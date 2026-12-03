@@ -73,6 +73,7 @@ By default `PUBLIC_BASE_URL=http://localhost:3000` generates links that only res
 | `npm test`                | Run Vitest across all workspace projects                                |
 | `npm run build`           | Build `packages/shared`, `apps/server`, and `apps/web`                  |
 | `npm run sim`             | Stream `fixtures/sample.wav` over WebSocket and verify DB               |
+| `npm run check:providers` | Smoke-check configured cloud STT and LLM credentials                    |
 | `npm run measure-latency` | Stream a WAV over WebSocket and append p50/p95/max to `docs/LATENCY.md` |
 | `npm run seed`            | Placeholder (`not implemented yet`, Phase 6)                            |
 
@@ -95,6 +96,28 @@ To measure transcription lag (`wallClockElapsedMs - transcriptEndMs`) and append
 ```bash
 npm run measure-latency -- fixtures/sample.wav
 ```
+
+To convert any audio clip (for example an MP3 or M4A recording) into a 16 kHz mono PCM16 WAV file in `fixtures/private/` (gitignored) for real-speech latency testing:
+
+```bash
+ffmpeg -i input.mp3 -ar 16000 -ac 1 -c:a pcm_s16le fixtures/private/speech-sample.wav
+```
+
+## Real Providers
+
+By default Vinxa Live runs with `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` so everything works offline with zero API keys. When switching to cloud providers:
+
+1. **Configure `.env`:**
+   - Speech-to-text: set `STT_PROVIDER=deepgram` and `STT_API_KEY=<your key>`.
+   - Notes generation: set `LLM_PROVIDER` to `gemini`, `openai`, or `anthropic`, set `LLM_API_KEY=<your key>`, and set `LLM_MODEL=<current fast model from your provider's docs>` (required; optional `LLM_ENDPOINT` overrides the vendor base URL).
+   - Optional credit-safety limit: `MAX_RECORDING_MINUTES=120` (1–600; automatically finalizes a stream when reached).
+2. **Verify credentials safely before recording:**
+   ```bash
+   npm run check:providers
+   ```
+   Unconfigured mock providers print `mock (skipped)`; active cloud providers print `OK` or `FAIL (<errorClass>)` without exposing keys, prompts, or outputs.
+3. **Switch back to offline mock mode anytime:** set `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` (or leave them blank in `.env`).
+4. **What data leaves the machine:** live 16 kHz mono audio chunks stream over TLS WebSocket to the configured STT provider, and assembled transcript text is sent over HTTPS to the configured LLM provider. See [docs/PRIVACY.md](file:///D:/Velloe/docs/PRIVACY.md).
 
 ## Notes Status Flow
 

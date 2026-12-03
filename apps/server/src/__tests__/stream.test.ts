@@ -2,12 +2,14 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import { type ServerWsMessage, ServerWsMessageSchema, type SttResult } from "@vinxa/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../app.js";
 import { openDatabase } from "../db/connection.js";
 import { createMeetingRepository } from "../db/repository.js";
 import { parseEnv, type ServerEnv } from "../env.js";
+import { SttAuthError } from "../providers/deepgram-stt.js";
 import { MockLlmProvider } from "../providers/mock-llm.js";
 import { MockSttProvider } from "../providers/mock-stt.js";
 import type { SttProvider, SttSession } from "../providers/stt.js";
@@ -665,6 +667,146 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
         url: `/api/meetings/${id}`,
       });
       expect(okDelete.statusCode).toBe(204);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("stops recording cleanly at maxRecordingMs, sends friendly status, and closes STT session", async () => {
+    const { dbPath, audioDir, env } = createTempHarness();
+    const db = openDatabase(dbPath);
+    let sessionClosed = false;
+
+    class LongSession extends EventEmitter implements SttSession {
+      sendAudio(): void {
+        this.emit("final", {
+          text: "Captured before credit-safety cap",
+          startMs: 0,
+          endMs: 900,
+          speaker: "spk_0",
+        });
+      }
+      async close(): Promise<void> {
+        sessionClosed = true;
+        this.emit("close");
+      }
+    }
+
+    const app = await buildApp(env, {
+      db,
+      maxRecordingMs: 60,
+      createSttProvider: () => ({
+        name: "long-test",
+        supportsDiarization: true,
+        async createSession() {
+          return new LongSession() as unknown as SttSession;
+        },
+      }),
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const wsBase = address.replace("http://", "ws://");
+
+      const createRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic" },
+      });
+      const { id } = createRes.json() as { id: string };
+
+      const client = await openWsClient(`${wsBase}/ws/meetings/${id}/stream`);
+      client.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "live");
+
+      client.ws.send(new Uint8Array(3200));
+      await client.waitForMessage((m) => m.type === "final");
+
+      const capStatus = await client.waitForMessage(
+        (m) =>
+          m.type === "status" &&
+          m.state === "finalizing" &&
+          m.message === "Maximum recording length reached",
+        3000,
+      );
+      expect(capStatus.type).toBe("status");
+      await client.waitForMessage((m) => m.type === "status" && m.state === "done");
+      await client.waitForClose();
+      expect(sessionClosed).toBe(true);
+
+      const repo = createMeetingRepository(db, { audioDir });
+      let detail = repo.getMeeting(id);
+      for (let i = 0; i < 40 && detail?.status !== "done"; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        detail = repo.getMeeting(id);
+      }
+      expect(detail?.status).toBe("done");
+      expect(detail?.segments).toHaveLength(1);
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it("sends terminal auth error without retrying and never logs fake STT_API_KEY", async () => {
+    const { dbPath, audioDir } = createTempHarness();
+    const fakeSttKey = "dg-secret-key-never-log-me";
+    const env = parseEnv({
+      DATABASE_PATH: dbPath,
+      AUDIO_DIR: audioDir,
+      WEB_ORIGIN: "http://localhost:3000",
+      PUBLIC_BASE_URL: "http://localhost:3000",
+      STT_PROVIDER: "deepgram",
+      STT_API_KEY: fakeSttKey,
+    });
+
+    const logChunks: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _encoding, callback) {
+        logChunks.push(chunk.toString("utf-8"));
+        callback();
+      },
+    });
+
+    let attempts = 0;
+    const app = await buildApp(env, {
+      loggerStream,
+      sttBackoffMs: [5, 5, 5, 5, 5],
+      createSttProvider: () => ({
+        name: "deepgram",
+        supportsDiarization: true,
+        async createSession() {
+          attempts += 1;
+          throw new SttAuthError(`Speech service rejected key ${fakeSttKey}`);
+        },
+      }),
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const wsBase = address.replace("http://", "ws://");
+
+      const createRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic" },
+      });
+      const { id } = createRes.json() as { id: string };
+
+      const client = await openWsClient(`${wsBase}/ws/meetings/${id}/stream`);
+      client.ws.send(JSON.stringify({ type: "start", language: "en" }));
+
+      const errMsg = await client.waitForMessage((m) => m.type === "status" && m.state === "error");
+      expect(errMsg).toEqual({
+        type: "status",
+        state: "error",
+        message: "Speech service rejected the API key",
+      });
+      await client.waitForClose();
+      expect(attempts).toBe(1);
+
+      const allLogs = logChunks.join("");
+      expect(allLogs).not.toContain(fakeSttKey);
     } finally {
       await app.close();
     }

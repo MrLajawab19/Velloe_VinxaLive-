@@ -9,6 +9,7 @@ import type { FastifyInstance } from "fastify";
 import type { MeetingRepository } from "../db/repository.js";
 import type { ServerEnv } from "../env.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
+import { isTerminalSttError, scrubSttSecrets } from "../providers/deepgram-stt.js";
 import { ResilientSttSession } from "../providers/resilient-stt.js";
 import type { SttProvider, SttSession } from "../providers/stt.js";
 import { sendApiError } from "../routes/meetings.js";
@@ -65,10 +66,11 @@ function sendWs(
 
 export interface StreamRouteOptions {
   env: ServerEnv;
-  createSttProvider: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
+  createSttProvider: (env: ServerEnv) => SttProvider;
   notesManager: NotesJobManager;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
+  maxRecordingMs?: number;
 }
 
 export interface StreamRouteHandle {
@@ -157,8 +159,16 @@ export function registerMeetingStreamRoute(
       let segmentIdx = existing.segments.length;
       let currentTurnId = crypto.randomUUID();
       let finalizePromise: Promise<void> | null = null;
+      let maxRecordingTimer: NodeJS.Timeout | null = null;
 
       app.log.info({ meetingId, event: "ws_connected" }, "Meeting stream connected");
+
+      const clearMaxRecordingTimer = () => {
+        if (maxRecordingTimer) {
+          clearTimeout(maxRecordingTimer);
+          maxRecordingTimer = null;
+        }
+      };
 
       const finalize = async (reason: "stop" | "close" | "error"): Promise<void> => {
         if (finalizePromise) {
@@ -166,6 +176,7 @@ export function registerMeetingStreamRoute(
         }
 
         finalizePromise = (async () => {
+          clearMaxRecordingTimer();
           try {
             repo.setStatus(meetingId, "finalizing");
             app.log.info({ meetingId, state: "finalizing", reason }, "Finalizing meeting stream");
@@ -281,11 +292,14 @@ export function registerMeetingStreamRoute(
         });
 
         sttSession.on("error", (err: Error) => {
-          app.log.error({ meetingId, error: err.message }, "STT session error");
+          const safeMsg = isTerminalSttError(err)
+            ? "Speech service rejected the API key"
+            : scrubSttSecrets(err.message || "Speech recognition error", options.env.STT_API_KEY);
+          app.log.error({ meetingId, errorClass: err.name, error: safeMsg }, "STT session error");
           sendWs(socket, {
             type: "status",
             state: "error",
-            message: err.message || "Speech recognition error",
+            message: safeMsg,
           });
           if (socket.readyState === WS_READY_STATE_OPEN) {
             socket.close(1011, "STT connection failed");
@@ -401,11 +415,43 @@ export function registerMeetingStreamRoute(
             sendWs(socket, { type: "ready", provider: sttProvider.name });
             sendWs(socket, { type: "status", state: "live" });
             app.log.info({ meetingId, state: "live", provider: sttProvider.name }, "Stream live");
+
+            const capMs = options.maxRecordingMs ?? options.env.MAX_RECORDING_MINUTES * 60 * 1000;
+            maxRecordingTimer = setTimeout(() => {
+              maxRecordingTimer = null;
+              if (finalizePromise) {
+                return;
+              }
+              app.log.info(
+                { meetingId, maxRecordingMs: capMs },
+                "Maximum recording length reached",
+              );
+              sendWs(socket, {
+                type: "status",
+                state: "finalizing",
+                message: "Maximum recording length reached",
+              });
+              void finalize("stop");
+            }, capMs);
+            if (typeof maxRecordingTimer.unref === "function") {
+              maxRecordingTimer.unref();
+            }
           } catch (err) {
             starting = false;
-            const message =
-              err instanceof Error ? err.message : "Failed to initialize speech-to-text";
-            app.log.error({ meetingId, error: message }, "Failed to start STT session");
+            const message = isTerminalSttError(err)
+              ? "Speech service rejected the API key"
+              : scrubSttSecrets(
+                  err instanceof Error ? err.message : "Failed to initialize speech-to-text",
+                  options.env.STT_API_KEY,
+                );
+            app.log.error(
+              {
+                meetingId,
+                errorClass: err instanceof Error ? err.name : "Error",
+                error: message,
+              },
+              "Failed to start STT session",
+            );
             sendWs(socket, { type: "status", state: "error", message });
             if (socket.readyState === WS_READY_STATE_OPEN) {
               socket.close(1011, "STT initialization failed");

@@ -17,14 +17,15 @@ import { registerMeetingStreamRoute } from "./ws/stream.js";
 export interface BuildAppOptions {
   db?: Database.Database;
   loggerStream?: Writable;
-  createSttProvider?: (env: Pick<ServerEnv, "STT_PROVIDER">) => SttProvider;
-  createLlmProvider?: (env: Pick<ServerEnv, "LLM_PROVIDER">) => LlmProvider;
+  createSttProvider?: (env: ServerEnv) => SttProvider;
+  createLlmProvider?: (env: ServerEnv) => LlmProvider;
   notesManager?: NotesJobManager;
   runStartupNotes?: boolean;
   notesAttemptTimeoutMs?: number;
   notesMaxConcurrency?: number;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
+  maxRecordingMs?: number;
 }
 
 /**
@@ -145,6 +146,7 @@ export async function buildApp(
     notesManager,
     ...(options.sttBackoffMs ? { sttBackoffMs: options.sttBackoffMs } : {}),
     ...(options.sttMaxBufferBytes ? { sttMaxBufferBytes: options.sttMaxBufferBytes } : {}),
+    ...(options.maxRecordingMs ? { maxRecordingMs: options.maxRecordingMs } : {}),
   });
   isStreamActive = streamHandle.isStreamActive;
 

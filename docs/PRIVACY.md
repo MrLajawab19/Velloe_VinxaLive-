@@ -7,7 +7,7 @@ This document describes the implemented privacy and data-handling guarantees in 
 - Recording cannot begin without explicit confirmation: `POST /api/meetings` requires `consent: true` (validated with Zod) and records a server-side `consent_at` timestamp.
 - Browser capture (`getUserMedia` / `getDisplayMedia`) is requested **only** after the user clicks the consent confirmation button and the server accepts consent.
 - For `tab` and `both` sources, the consent copy explicitly discloses that shared browser tab audio and other participants' voices are captured.
-- **Audio storage:** Live PCM audio frames are streamed over WebSocket directly to the configured STT provider and are **not** stored on disk by Vinxa Live unless audio upload/storage is enabled in a later phase (`POST /api/meetings/:id/audio` is not yet implemented). When non-mock cloud STT or LLM providers are configured, those third-party providers operate under their own data-retention policies.
+- **Audio streaming & third-party providers:** Live PCM audio frames are streamed over WebSocket directly to the configured speech-to-text provider (`STT_PROVIDER`: local `mock` by default, or cloud `deepgram`) and are **not** stored on disk by Vinxa Live unless audio upload/storage is enabled in a later phase (`POST /api/meetings/:id/audio` is not yet implemented). During post-recording summarization, assembled transcript lines are sent to the configured LLM provider (`LLM_PROVIDER`: local `mock` by default, or cloud `gemini`, `openai`, or `anthropic`). When cloud speech or LLM providers are active, audio/transcript data leaves your machine and those providers apply their own privacy and data-retention policies outside Vinxa Live's local hard delete.
 
 ## 2. Local Persistence & Permanent Deletion
 

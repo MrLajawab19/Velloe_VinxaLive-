@@ -268,6 +268,9 @@ async function generateJsonWithRetry(args: {
       if (args.isCancelled?.()) {
         throw new NotesCancelledError();
       }
+      if (err instanceof Error && (err as { terminal?: boolean }).terminal === true) {
+        throw err;
+      }
     } finally {
       if (timer) {
         clearTimeout(timer);
