@@ -13,7 +13,7 @@ Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 - **Live speaker-labeled transcription & resilient WS reconnect:** Stream partials and timestamped finals (`[mm:ss] Speaker N: ...`) over WebSocket (`/ws/meetings/:id/stream`) with up to 30 s local buffering and 5 backoff reconnect attempts.
 - **Demo Mode fallback & database seed:** Clearly labeled **Demo mode (simulated conversation, no microphone)** on `/record` and idempotent `npm run seed` (`3` sample meetings including mixed Hindi/English) using local mocks cleanly without calling external APIs.
 - **Background AI notes (`NotesJobManager`):** Immediate stop -> SQLite persistence -> non-blocking structured notes (`title`, `summary`, `decisions`, `actionItems` with transcript-verified owners) with Zod validation, 1 retry, and non-destructive regeneration.
-- **Library, full-text search, rename & exports:** SQLite FTS5 keyword search with highlighted snippets (including Devanagari/Hindi), inline meeting title editing, safe per-meeting speaker renaming/resetting, and neutralized `.md` + static-OFL Unicode `.pdf` exports (`Noto Sans` + `Noto Sans Devanagari`).
+- **Library, full-text search, Ask Q&A, rename & exports:** SQLite FTS5 keyword search with highlighted snippets (including Devanagari/Hindi), grounded **Ask your meetings** Q&A (`POST /api/ask`, single-meeting or cross-meeting keyword retrieval with cited `[mm:ss] Speaker` sources, mock `passages_only` fallback, rate-limited at 10 req/min), inline meeting title editing, safe per-meeting speaker renaming/resetting, and neutralized `.md` + static-OFL Unicode `.pdf` exports (`Noto Sans` + `Noto Sans Devanagari`).
 - **Revocable sharing & verified hard delete:** 256-bit base64url `/shared/[token]` SSR read-only view, instant revocation, and transactional deletion across tables, FTS index, `secure_delete`, and WAL truncation.
 
 ---
@@ -164,7 +164,7 @@ docs/          PRD, architecture, privacy, dependencies, manual test & demo runb
 - **Audio is streamed, not stored:** Audio frames stream to the active STT provider and are not persisted to disk (`POST /api/meetings/:id/audio` is not implemented).
 - **No user authentication:** Intended for local/single-operator hackathon use; anyone reaching the server sees the library. Do not deploy publicly without adding auth.
 - **Desktop Chrome & Edge only:** Live capture relies on `AudioWorklet` and Chrome/Edge tab audio (`getDisplayMedia`); unsupported browsers see an incompatibility notice (Demo Mode remains usable).
-- **Unbuilt stretch/secondary adapters:** `whisper-local` sidecar (`apps/stt-sidecar`), `assemblyai` / `azure` STT adapters, highlights UI/persistence, webhook action-item push, Q&A over notes, and multi-language auto-translation are not built.
+- **Unbuilt stretch/secondary adapters:** `whisper-local` sidecar (`apps/stt-sidecar`), `assemblyai` / `azure` STT adapters, highlights UI/persistence, webhook action-item push, semantic/vector-embedding search (Ask uses SQLite FTS5 keyword + overlap retrieval), and multi-language auto-translation are not built.
 
 ---
 

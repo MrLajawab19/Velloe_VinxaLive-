@@ -1,0 +1,146 @@
+import { AskRequestBodySchema } from "@vinxa/shared";
+import type { FastifyInstance } from "fastify";
+import type { ZodError } from "zod";
+import {
+  answerAskQuestion,
+  ASK_ATTEMPT_TIMEOUT_MS,
+  ASK_RATE_LIMIT_MAX_REQUESTS,
+  ASK_RATE_LIMIT_WINDOW_MS,
+  AskRateLimiter,
+} from "../ask/ask.js";
+import type { MeetingRepository } from "../db/repository.js";
+import type { LlmProvider } from "../providers/llm.js";
+import { LlmAuthError, LlmModelNotFoundError, LlmTransientError } from "../providers/llm-http.js";
+import { sendApiError } from "./meetings.js";
+
+function formatZodError(err: ZodError): string {
+  return err.issues
+    .map((issue) => {
+      const loc = issue.path.length > 0 ? issue.path.join(".") : "body";
+      return `${loc}: ${issue.message}`;
+    })
+    .join("; ");
+}
+
+export interface RegisterAskRoutesOptions {
+  getLlmProvider: () => LlmProvider;
+  now?: () => number;
+  maxRequestsPerMinute?: number;
+  rateLimitWindowMs?: number;
+  attemptTimeoutMs?: number;
+}
+
+/**
+ * Registers POST /api/ask for keyword-grounded Q&A across saved meetings or a single meeting.
+ */
+export function registerAskRoutes(
+  app: FastifyInstance,
+  repo: MeetingRepository,
+  options: RegisterAskRoutesOptions,
+): void {
+  const rateLimiter = new AskRateLimiter({
+    maxRequests: options.maxRequestsPerMinute ?? ASK_RATE_LIMIT_MAX_REQUESTS,
+    windowMs: options.rateLimitWindowMs ?? ASK_RATE_LIMIT_WINDOW_MS,
+    now: options.now,
+  });
+
+  app.post("/api/ask", async (request, reply) => {
+    const parsed = AskRequestBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    const { question, meetingId } = parsed.data;
+    const scope: "single" | "all" = meetingId ? "single" : "all";
+
+    if (meetingId !== undefined) {
+      const meeting = repo.getMeeting(meetingId);
+      if (!meeting) {
+        return sendApiError(reply, 404, "not_found", "Meeting not found");
+      }
+      if (meeting.isDemo) {
+        return sendApiError(
+          reply,
+          400,
+          "demo_not_supported",
+          "Ask is not available for demo meetings",
+        );
+      }
+      if (meeting.status === "recording") {
+        return sendApiError(
+          reply,
+          409,
+          "meeting_recording",
+          "Finish recording before asking questions about this meeting",
+        );
+      }
+    }
+
+    const limitResult = rateLimiter.consume();
+    if (!limitResult.allowed) {
+      reply.header("Retry-After", String(limitResult.retryAfterSeconds));
+      return sendApiError(
+        reply,
+        429,
+        "rate_limited",
+        "Too many questions right now. Please try again shortly.",
+      );
+    }
+
+    const startedMs = Date.now();
+    try {
+      const result = await answerAskQuestion({
+        repo,
+        getLlmProvider: options.getLlmProvider,
+        question,
+        meetingId,
+        attemptTimeoutMs: options.attemptTimeoutMs ?? ASK_ATTEMPT_TIMEOUT_MS,
+      });
+
+      request.log.info(
+        {
+          scope,
+          mode: result.response.mode,
+          meetingsCount: result.meetingsCount,
+          passagesCount: result.passagesCount,
+          durationMs: Date.now() - startedMs,
+          attempts: result.attempts,
+        },
+        "ask request completed",
+      );
+
+      return result.response;
+    } catch (err) {
+      const errorClass = err instanceof Error ? err.name : "UnknownError";
+      request.log.warn(
+        {
+          scope,
+          durationMs: Date.now() - startedMs,
+          errorClass,
+        },
+        "ask request failed",
+      );
+
+      if (err instanceof LlmTransientError) {
+        return sendApiError(
+          reply,
+          503,
+          "llm_busy",
+          "The AI service is busy. Please try again in a moment.",
+        );
+      }
+      if (err instanceof LlmAuthError) {
+        return sendApiError(reply, 502, "llm_auth_failed", "The AI service rejected the API key.");
+      }
+      if (err instanceof LlmModelNotFoundError) {
+        return sendApiError(
+          reply,
+          502,
+          "llm_model_not_found",
+          "The configured AI model was not found.",
+        );
+      }
+      return sendApiError(reply, 500, "ask_failed", "Could not generate an answer.");
+    }
+  });
+}

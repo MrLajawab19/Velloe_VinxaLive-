@@ -16,7 +16,9 @@ import {
 import Link from "next/link";
 import { notFound, useParams, useRouter } from "next/navigation";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { AskPanel } from "../../../components/AskPanel";
 import { ConfirmDialog } from "../../../components/ConfirmDialog";
+import { parseSegmentHashIdx } from "../../../lib/ask";
 import { formatTimestampMmSs, getApiBaseUrl } from "../../../lib/format";
 import { buildOwnerShareUrl } from "../../../lib/snippet";
 
@@ -75,6 +77,7 @@ export default function MeetingDetailPage() {
   const [speakerDraft, setSpeakerDraft] = useState("");
   const [speakerSaving, setSpeakerSaving] = useState(false);
   const [speakerError, setSpeakerError] = useState<string | null>(null);
+  const [highlightedSegmentIdx, setHighlightedSegmentIdx] = useState<number | null>(null);
 
   const pollInFlightRef = useRef(false);
   const pollStartedAtRef = useRef<number | null>(null);
@@ -172,6 +175,58 @@ export default function MeetingDetailPage() {
   }, []);
 
   const currentStatus = state.status === "ready" ? state.meeting.status : null;
+
+  useEffect(() => {
+    if (state.status !== "ready") {
+      return;
+    }
+
+    let rafId: number | null = null;
+    let clearHighlightTimer: number | null = null;
+
+    const focusHashSegment = () => {
+      const idx = parseSegmentHashIdx(window.location.hash);
+      if (idx === null) {
+        return;
+      }
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (clearHighlightTimer !== null) {
+        window.clearTimeout(clearHighlightTimer);
+      }
+      rafId = window.requestAnimationFrame(() => {
+        const target = document.getElementById(`seg-${idx}`);
+        if (!target) {
+          return;
+        }
+        const prefersReducedMotion =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        target.scrollIntoView({
+          behavior: prefersReducedMotion ? "auto" : "smooth",
+          block: "center",
+        });
+        setHighlightedSegmentIdx(idx);
+        clearHighlightTimer = window.setTimeout(() => {
+          setHighlightedSegmentIdx((prev) => (prev === idx ? null : prev));
+        }, 2500);
+      });
+    };
+
+    focusHashSegment();
+    window.addEventListener("hashchange", focusHashSegment);
+
+    return () => {
+      window.removeEventListener("hashchange", focusHashSegment);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (clearHighlightTimer !== null) {
+        window.clearTimeout(clearHighlightTimer);
+      }
+    };
+  }, [state.status]);
 
   // Visibility-aware non-overlapping 2-second poll while status is "finalizing".
   useEffect(() => {
@@ -1104,6 +1159,16 @@ export default function MeetingDetailPage() {
             </section>
           )}
 
+          {!state.meeting.isDemo &&
+            state.meeting.status !== "recording" &&
+            !(state.meeting.status === "finalizing" && state.meeting.segments.length === 0) && (
+              <AskPanel
+                scopeTitle="Ask about this meeting"
+                meetingId={state.meeting.id}
+                placeholder="Ask a question about this meeting's transcript..."
+              />
+            )}
+
           <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
             <h2 className="text-lg font-semibold text-slate-900">Transcript</h2>
             {state.meeting.segments.length === 0 ? (
@@ -1115,8 +1180,17 @@ export default function MeetingDetailPage() {
                     state.meeting.speakerNames,
                     seg.speaker,
                   );
+                  const isHighlighted = highlightedSegmentIdx === seg.idx;
                   return (
-                    <div key={seg.id} className="text-sm leading-relaxed text-slate-900">
+                    <div
+                      key={seg.id}
+                      id={`seg-${seg.idx}`}
+                      className={`scroll-mt-24 text-sm leading-relaxed text-slate-900 ${
+                        isHighlighted
+                          ? "rounded-md bg-amber-100 px-2 py-1 ring-2 ring-amber-400 transition-colors"
+                          : ""
+                      }`}
+                    >
                       <span className="mr-2 font-mono text-xs text-slate-500">
                         [{formatTimestampMmSs(seg.startMs)}]
                       </span>

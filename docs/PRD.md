@@ -24,7 +24,7 @@ Leads moving between calls lack time to take minutes, verify owners, or search p
 - **Mock-first adapters:** Local mocks keep CI and offline demos working without keys alongside Deepgram, Gemini, OpenAI, and Anthropic adapters.
 - **Local SQLite without audio storage:** Keeps deployment simple (`POST /api/meetings/:id/audio` omitted).
 - **No user authentication:** Fast single-operator setup; unsuitable for public multi-user hosting without auth.
-- **Deferred stretch items:** Highlights UI/persistence, webhooks, Q&A, and the `whisper-local` sidecar remain unbuilt.
+- **Deferred stretch items:** Highlights UI/persistence, webhooks, semantic/vector-embedding search (Ask your meetings uses keyword FTS5 retrieval), and the `whisper-local` sidecar remain unbuilt.
 
 ## Success Measures
 

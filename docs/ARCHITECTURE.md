@@ -65,7 +65,7 @@ flowchart TD
 |      |    <-- receives TRANSCRIPT TEXT only (nonce-delimited)         |
 |      |    (or in-process MockLlmProvider when mock or isDemo=true)    |
 |      v                                                                |
-|  - REST API: /api/meetings, /api/search, /export.md, /export.pdf,     |
+|  - REST API: /api/meetings, /api/search, /api/ask, /export.md, /export.pdf,|
 |              /regenerate, /share, DELETE hard-delete, /api/health     |
 +------------------------------+----------------------------------------+
                                |
@@ -88,7 +88,7 @@ flowchart TD
 ## 2. Components
 
 - **`apps/web` (Next.js 16 App Router, React 19, Tailwind CSS v4):** Home library + FTS5 search (`/`), capture + Demo Mode setup (`/record`), meeting detail with title edit, speaker rename, regeneration, export, sharing, and delete (`/meetings/[id]`), dynamic read-only SSR share viewer (`/shared/[token]`), error/404 boundaries, and browser `AudioWorklet` resampler (`public/audio-processor.js`).
-- **`apps/server` (Fastify + `@fastify/websocket` + `better-sqlite3` + `pdfkit`):** REST endpoints, WebSocket streaming gateway, `ResilientSttSession`, per-meeting provider resolution (`resolveProviders`), `NotesJobManager`, SQLite repository + FTS5 indexer, Unicode PDF generator (bundled OFL static Noto Sans & Noto Sans Devanagari fonts), and deterministic seeder.
+- **`apps/server` (Fastify + `@fastify/websocket` + `better-sqlite3` + `pdfkit`):** REST endpoints (including `POST /api/ask` keyword retrieval + grounded Q&A), WebSocket streaming gateway, `ResilientSttSession`, per-meeting provider resolution (`resolveProviders`), `NotesJobManager`, SQLite repository + FTS5 indexer, Unicode PDF generator (bundled OFL static Noto Sans & Noto Sans Devanagari fonts), and deterministic seeder.
 - **`packages/shared` (`@vinxa/shared`):** Zod validation schemas for REST payloads, WebSocket messages, `NotesOutput`, `HealthResponse`, latency percentile utilities, single-line sanitization, and neutralized Markdown builder.
 - **`scripts/`:** CLI test tools (`simulate-stream.ts` with `--demo`, `check-providers.ts`, `measure-latency.ts`, `seed.ts`, `generate-sample-wav.ts`).
 
@@ -144,6 +144,7 @@ Decoupling transcript persistence from LLM calls makes **Stop recording** immedi
 - Provider factories read `.env` config (`STT_PROVIDER` / `LLM_PROVIDER`) at app initialization, but runtime execution calls `resolveProviders(meeting)` per meeting:
   - If `meeting.isDemo === true`, it always returns `MockSttProvider` and `MockLlmProvider` across WebSocket capture, background `NotesJobManager`, `regenerate`, and startup recovery.
   - Otherwise it returns the configured adapters: `DeepgramSttProvider` (`nova-3`, interim results, `diarize=true`, `utterance_end_ms=1000`, `vad_events=true`, terminal `401` and pre-open `403` auth detection, secret-scrubbing) and `GeminiLlmProvider` / `OpenAiLlmProvider` / `AnthropicLlmProvider` (structured JSON outputs, retry once on failure, hallucinated-owner stripping under Unicode word boundaries, chunking > 12,000 chars, per-request random nonce `<transcript-<hex>>` prompt isolation).
+- `POST /api/ask` (**Ask your meetings**): Uses SQLite FTS5 (`buildAskFtsQuery`, prefix matching at >= 4 chars) + Unicode keyword overlap + +/-1 neighbor segment expansion (or the whole transcript when a single non-demo meeting fits within 8,000 characters), rate-limited to 10 requests/minute. Real LLM mode uses nonce-isolated JSON prompting and requires valid `citedSourceIds`; mock mode returns top 5 passages (`mode: "passages_only"`) with zero LLM calls. Demo (`is_demo = 1`) and active `recording` meetings are excluded.
 - `whisper-local` (`apps/stt-sidecar`), `assemblyai`, and `azure` throw explicit not-implemented errors.
 
 ---

@@ -284,6 +284,7 @@ export interface MeetingRepository {
   recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null;
   indexMeeting(meetingId: string): void;
   searchMeetings(rawQuery: string, limit?: number): SearchResultItem[];
+  findAskCandidateMeetingIds(ftsQuery: string, limit?: number): string[];
   createShareToken(meetingId: string): string | null;
   revokeShareToken(meetingId: string): boolean;
   getMeetingByShareToken(token: string): SharedMeetingView | null;
@@ -400,6 +401,17 @@ export function createMeetingRepository(
     FROM search_idx s
     JOIN meetings m ON m.id = s.meeting_id
     WHERE search_idx MATCH ?
+    ORDER BY bm25(search_idx, 0.0, 10.0, 4.0, 1.0, 3.0, 3.0) ASC, m.created_at DESC
+    LIMIT ?
+  `);
+
+  const stmtFindAskCandidateIds = db.prepare(`
+    SELECT s.meeting_id AS meetingId
+    FROM search_idx s
+    JOIN meetings m ON m.id = s.meeting_id
+    WHERE search_idx MATCH ?
+      AND m.is_demo = 0
+      AND m.status != 'recording'
     ORDER BY bm25(search_idx, 0.0, 10.0, 4.0, 1.0, 3.0, 3.0) ASC, m.created_at DESC
     LIMIT ?
   `);
@@ -783,6 +795,18 @@ export function createMeetingRepository(
         status: MeetingStatusSchema.parse(row.status),
         snippet: parseSnippetToParts(row.rawSnippet ?? "", openMark, closeMark),
       }));
+    },
+
+    findAskCandidateMeetingIds(ftsQuery: string, limit = 5): string[] {
+      const trimmed = ftsQuery.trim();
+      if (!trimmed) {
+        return [];
+      }
+      const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)));
+      const rows = stmtFindAskCandidateIds.all(trimmed, safeLimit) as Array<{
+        meetingId: string;
+      }>;
+      return rows.map((r) => r.meetingId);
     },
 
     createShareToken(meetingId: string): string | null {

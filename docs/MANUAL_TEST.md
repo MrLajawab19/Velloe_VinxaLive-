@@ -1,4 +1,4 @@
-# Manual Test Checklist (Phases 2–6)
+# Manual Test Checklist (Phases 2–7a)
 
 Run the app locally (`npm run dev`, or with real providers configured in `.env` after `npm run check:providers`):
 
@@ -102,3 +102,14 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
     - Visit `/meetings/nonexistent-id` and `/does-not-exist`: confirm friendly 404 states with **Back to meetings**.
     - Inspect `/`, `/record`, `/meetings/[id]` at `375px` viewport width with no horizontal overflow or clipped buttons.
     - Press `Tab` at page top to verify **Skip to content** link focuses `#main-content`; test with OS/browser Reduced Motion enabled to confirm pulse/spin animations stop.
+
+## Phase 7a: Ask Your Meetings (`POST /api/ask`)
+
+25. **[Needs human check] Cross-meeting Ask on `/` (Mock vs Live LLM):**
+    - On `/`, enter a 2-character question in **Ask your meetings** -> verify Submit stays disabled and `"Enter at least 3 characters"` hint appears.
+    - Ask a matching question under Mock providers -> verify the `"Mock mode: showing matching passages only (no AI answer)"` banner and cited source cards appear with links to `/meetings/<id>#seg-N`.
+    - Ask a matching question with real LLM keys configured -> verify a plain-text answer appears with `"AI-generated from your transcripts. Check the cited sources."` and cited sources; ask an unrelated nonsense question (`xylophone quantum penguin`) and verify `"I couldn't find that in your saved meetings."`.
+    - Rapidly submit twice cleanly -> confirm earlier request does not overwrite newer answer, and hitting submit while loading dims the previous answer cleanly.
+26. **[Needs human check] Single-meeting Ask & `#seg-N` deep links:**
+    - Click a cited source link from Ask -> verify navigation to `/meetings/<id>#seg-N` scrolls to and briefly highlights the matching transcript segment (instant scroll when Reduced Motion is enabled).
+    - Open a **Demo (simulated)** meeting detail page and a `/shared/<token>` read-only page -> confirm the **Ask** panel is absent on both.

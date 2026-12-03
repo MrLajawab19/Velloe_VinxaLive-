@@ -11,6 +11,7 @@ import { NotesJobManager } from "./notes/pipeline.js";
 import { createResolveProviders, type ResolveProvidersFn } from "./providers/factory.js";
 import type { LlmProvider } from "./providers/llm.js";
 import type { SttProvider } from "./providers/stt.js";
+import { registerAskRoutes } from "./routes/ask.js";
 import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
 import { registerMeetingStreamRoute } from "./ws/stream.js";
 
@@ -27,6 +28,9 @@ export interface BuildAppOptions {
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
   maxRecordingMs?: number;
+  askNow?: () => number;
+  askRateLimitMax?: number;
+  askAttemptTimeoutMs?: number;
 }
 
 /**
@@ -151,6 +155,12 @@ export async function buildApp(
     publicBaseUrl: env.PUBLIC_BASE_URL,
     notesManager,
     isStreamActive: (meetingId) => isStreamActive(meetingId),
+  });
+  registerAskRoutes(app, repo, {
+    getLlmProvider: () => resolveProviders({ isDemo: false }).llm(),
+    now: options.askNow,
+    maxRequestsPerMinute: options.askRateLimitMax,
+    attemptTimeoutMs: options.askAttemptTimeoutMs,
   });
   const streamHandle = registerMeetingStreamRoute(app, repo, {
     env,

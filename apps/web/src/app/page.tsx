@@ -11,6 +11,7 @@ import {
 } from "@vinxa/shared";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
+import { AskPanel } from "../components/AskPanel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   formatDurationHuman,
@@ -350,6 +351,10 @@ export default function HomePage() {
           {searchLiveAnnouncement}
         </div>
       </section>
+
+      <div className="mt-6">
+        <AskPanel scopeTitle="Ask your meetings" />
+      </div>
 
       {showingSearchResults ? (
         <section className="mt-6" aria-label="Search results">

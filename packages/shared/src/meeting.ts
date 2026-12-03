@@ -323,3 +323,48 @@ export const ApiErrorSchema = z.object({
   message: z.string(),
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
+
+export const AskRequestBodySchema = z
+  .object({
+    question: z
+      .string()
+      .transform(sanitizeSingleLineInput)
+      .pipe(
+        z
+          .string()
+          .min(3, "Question must be 3 to 500 characters")
+          .max(500, "Question must be 3 to 500 characters"),
+      ),
+    meetingId: z.string().trim().min(1, "meetingId cannot be empty").optional(),
+  })
+  .strict();
+export type AskRequestBody = z.infer<typeof AskRequestBodySchema>;
+
+export const AskSourceSchema = z.object({
+  sourceId: z.string().min(1),
+  meetingId: z.string().min(1),
+  meetingTitle: z.string().min(1),
+  idx: z.number().int().nonnegative(),
+  startMs: z.number().nonnegative(),
+  speaker: z.string().min(1),
+  text: z.string(),
+});
+export type AskSource = z.infer<typeof AskSourceSchema>;
+
+export const AskModeSchema = z.enum(["ai", "passages_only"]);
+export type AskMode = z.infer<typeof AskModeSchema>;
+
+export const AskResponseSchema = z.object({
+  found: z.boolean(),
+  answer: z.string().nullable(),
+  mode: AskModeSchema,
+  sources: z.array(AskSourceSchema),
+});
+export type AskResponse = z.infer<typeof AskResponseSchema>;
+
+export const LlmAskOutputSchema = z.object({
+  found: z.boolean(),
+  answer: z.string().max(1200),
+  citedSourceIds: z.array(z.string().min(1)).max(8),
+});
+export type LlmAskOutput = z.infer<typeof LlmAskOutputSchema>;
