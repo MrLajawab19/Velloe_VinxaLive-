@@ -506,7 +506,7 @@ export default function MeetingDetailPage() {
         return;
       }
       setDeleteDialogOpen(false);
-      router.push("/");
+      router.push("/dashboard");
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : "Failed to delete meeting.");
     } finally {
@@ -655,7 +655,7 @@ export default function MeetingDetailPage() {
     >
       <div className="flex items-center justify-between">
         <Link
-          href="/"
+          href="/dashboard"
           className="text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
         >
           &larr; Back to meetings
@@ -1166,6 +1166,7 @@ export default function MeetingDetailPage() {
                 scopeTitle="Ask about this meeting"
                 meetingId={state.meeting.id}
                 placeholder="Ask a question about this meeting's transcript..."
+                enableHistory
               />
             )}
 
@@ -1224,7 +1225,7 @@ export default function MeetingDetailPage() {
       <ConfirmDialog
         open={deleteDialogOpen}
         title="Permanently delete meeting?"
-        description="This permanently deletes the meeting, its full transcript, AI notes (summary, decisions, action items), search index entries, share link, and any stored audio file. This action cannot be undone."
+        description="This permanently deletes the meeting, its full transcript, AI notes (summary, decisions, action items), search index entries, share link, any saved Ask chat pairs referencing it, and any stored audio file. This action cannot be undone."
         confirmLabel="Delete permanently"
         pending={deletePending}
         error={deleteError}

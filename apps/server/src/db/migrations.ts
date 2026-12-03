@@ -98,6 +98,36 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 4,
+    name: "add_chat_history",
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE chat_messages (
+          id TEXT PRIMARY KEY,
+          pair_id TEXT NOT NULL,
+          meeting_id TEXT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+          content TEXT NOT NULL,
+          mode TEXT NULL,
+          found INTEGER NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE chat_message_sources (
+          message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+          meeting_id TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          idx INTEGER NOT NULL
+        );
+
+        CREATE INDEX idx_chat_messages_thread ON chat_messages(meeting_id, created_at);
+        CREATE INDEX idx_chat_messages_pair ON chat_messages(pair_id);
+        CREATE INDEX idx_chat_sources_message ON chat_message_sources(message_id);
+        CREATE INDEX idx_chat_sources_meeting ON chat_message_sources(meeting_id);
+      `);
+    },
+  },
 ];
 
 /**

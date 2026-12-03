@@ -29,9 +29,11 @@ This document explains how Vinxa Live collects, transmits, retains, shares, and 
 | **Meeting metadata & `consent_at`**                            | Created on consent click             | **Yes** (`meetings` table)                                                                  | No                                                                                                                                                                                 |
 | **Transcript segments (`Speaker N`)**                          | Emitted by STT provider              | **Yes** (`segments` + FTS5 `search_idx`)                                                    | Sent over HTTPS to `LLM_PROVIDER` (**Gemini**, **OpenAI**, or **Anthropic**) for notes or **Ask** Q&A passages when non-mock and non-demo; stays local under `mock` / `demo: true` |
 | **Structured notes (title, summary, decisions, action items)** | Returned by `LLM_PROVIDER`           | **Yes** (`meetings`, `decisions`, `action_items`, `search_idx`)                             | Viewable only in app UI, downloaded exports, or active `/shared/<token>`                                                                                                           |
+| **Saved Ask chat history (`chat_messages`, refs)**             | User questions & Ask answers         | **Yes** (`chat_messages`, `chat_message_sources` refs only)                                 | Matching passages are sent to `LLM_PROVIDER` during live Ask queries; stored history stays local and is never included in exports or `/shared/<token>`                             |
 | **Custom speaker display names**                               | User input on `/meetings/[id]`       | **Yes** (`speaker_names` table)                                                             | Viewable in exports and active `/shared/<token>`                                                                                                                                   |
 
-- **No authentication (including cross-meeting Ask):** Vinxa Live has **no user login**. Anyone with network access to `localhost:3000` (or the LAN IP when running `dev:lan`) and `:4000` can view, edit, export, share, delete, or query **Ask your meetings** across all non-demo saved recordings in the library (read-only `/shared/[token]` links do not expose Ask).
+- **No authentication (including cross-meeting Ask & saved chat history):** Vinxa Live has **no user login**. Anyone with network access to `localhost:3000` (or the LAN IP when running `dev:lan`) and `:4000` can view, edit, export, share, delete, query **Ask your meetings**, or read saved Ask chat questions and answers across non-demo recordings (`/shared/[token]` does not expose Ask or chat history).
+- **Chat retention:** Questions and answers sent with `save: true` are stored locally in SQLite (with source references re-hydrated dynamically from `segments`, never copying transcript text) until you click **Clear chat** (`DELETE /api/chat`), exceed the 200-message per-thread cap, or permanently delete any cited meeting.
 
 ---
 
@@ -44,11 +46,11 @@ This document explains how Vinxa Live collects, transmits, retains, shares, and 
 
 ## 4. Permanent Deletion & Honest Limits
 
-Triggering **Delete** (in `/`, `/meetings/[id]`, or `DELETE /api/meetings/:id`) shows an explicit confirmation dialog (focusing **Cancel** by default) detailing permanent removal across every local store:
+Triggering **Delete** (in `/dashboard`, `/meetings/[id]`, or `DELETE /api/meetings/:id`) shows an explicit confirmation dialog (focusing **Cancel** by default) detailing permanent removal across every local store:
 
 1. Rejects with HTTP `409` if a live WebSocket recording is active (`Stop recording` must finish first).
 2. Calls `NotesJobManager.cancel(id)` so an in-flight LLM call cannot write back after deletion (`setNotes` and `indexMeeting` also re-verify the meeting row inside their SQLite transactions).
-3. Inside one SQLite transaction: removes `search_idx` FTS5 entries, clears `share_token`, and deletes the `meetings` row (cascading to `segments`, `decisions`, `action_items`, `highlights`, and `speaker_names`). Connections enforce `PRAGMA secure_delete = ON`.
+3. Inside one SQLite transaction: deletes every Ask chat pair (`user` + `assistant` messages matching `pair_id` via `chat_message_sources.meeting_id`) referencing that meeting — including global cross-meeting Q&A pairs citing multiple meetings (for example A and B), because the saved answer may contain content from the deleted meeting while keeping meeting B and unrelated chats intact — then removes `search_idx` FTS5 entries, clears `share_token`, and deletes the `meetings` row (cascading to `segments`, `decisions`, `action_items`, `highlights`, `speaker_names`, and the meeting's own `chat_messages` thread). Connections enforce `PRAGMA secure_delete = ON`.
 4. Runs `PRAGMA wal_checkpoint(TRUNCATE)` so deleted bytes do not linger in the `-wal` file or freed SQLite pages.
 5. Removes any referenced `audio_path` file only after path-traversal validation confines it inside `AUDIO_DIR` (in normal operation `audio_path` is always `NULL`).
 
