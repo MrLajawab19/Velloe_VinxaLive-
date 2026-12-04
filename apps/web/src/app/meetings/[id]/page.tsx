@@ -19,7 +19,7 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import { AskPanel } from "../../../components/AskPanel";
 import { ConfirmDialog } from "../../../components/ConfirmDialog";
 import { parseSegmentHashIdx } from "../../../lib/ask";
-import { formatTimestampMmSs, getApiBaseUrl } from "../../../lib/format";
+import { formatTranscriptLineParts, getApiBaseUrl } from "../../../lib/format";
 import { buildOwnerShareUrl } from "../../../lib/snippet";
 
 type DetailState =
@@ -1177,10 +1177,12 @@ export default function MeetingDetailPage() {
             ) : (
               <div className="mt-4 space-y-3">
                 {state.meeting.segments.map((seg) => {
-                  const displaySpeaker = resolveSpeakerDisplayName(
-                    state.meeting.speakerNames,
-                    seg.speaker,
-                  );
+                  const lineParts = formatTranscriptLineParts({
+                    startMs: seg.startMs,
+                    speaker: seg.speaker,
+                    speakerNames: state.meeting.speakerNames,
+                    text: seg.text,
+                  });
                   const isHighlighted = highlightedSegmentIdx === seg.idx;
                   return (
                     <div
@@ -1193,10 +1195,12 @@ export default function MeetingDetailPage() {
                       }`}
                     >
                       <span className="mr-2 font-mono text-xs text-slate-500">
-                        [{formatTimestampMmSs(seg.startMs)}]
+                        {lineParts.timestamp}
                       </span>
-                      <span className="mr-2 font-semibold text-slate-800">{displaySpeaker}:</span>
-                      <span>{seg.text}</span>
+                      <span className="mr-2 font-semibold text-slate-800">
+                        {lineParts.speaker}:
+                      </span>
+                      <span>{lineParts.text}</span>
                     </div>
                   );
                 })}

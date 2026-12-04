@@ -89,6 +89,55 @@ export function formatMeetingSourceDisplay(source: MeetingSource, isDemo = false
   return formatSourceLabel(source);
 }
 
+export const UNKNOWN_PARTIAL_SPEAKER_LABEL = "Speaker ?";
+
+export interface TranscriptLineParts {
+  timestamp: string;
+  speaker: string;
+  text: string;
+}
+
+/**
+ * Formats a transcript line into consistent [mm:ss], resolved speaker display label, and text parts.
+ * Partial lines use UNKNOWN_PARTIAL_SPEAKER_LABEL ("Speaker ?") when no speaker has been observed yet.
+ */
+export function formatTranscriptLineParts(input: {
+  startMs: number;
+  speaker?: string | null;
+  speakerNames?: Record<string, string>;
+  text: string;
+  isPartial?: boolean;
+}): TranscriptLineParts {
+  const rawSpeaker = input.speaker?.trim() ?? "";
+  const speaker = rawSpeaker
+    ? input.speakerNames
+      ? resolveSpeakerDisplayName(input.speakerNames, rawSpeaker)
+      : rawSpeaker
+    : input.isPartial
+      ? UNKNOWN_PARTIAL_SPEAKER_LABEL
+      : "Speaker 1";
+
+  return {
+    timestamp: `[${formatTimestampMmSs(input.startMs)}]`,
+    speaker,
+    text: input.text,
+  };
+}
+
+/**
+ * Formats a transcript line as "[mm:ss] Speaker Display Name: text".
+ */
+export function formatTranscriptLine(input: {
+  startMs: number;
+  speaker?: string | null;
+  speakerNames?: Record<string, string>;
+  text: string;
+  isPartial?: boolean;
+}): string {
+  const parts = formatTranscriptLineParts(input);
+  return `${parts.timestamp} ${parts.speaker}: ${parts.text}`;
+}
+
 /**
  * Resolves a speaker's custom display name safely from a speakerNames map.
  */
@@ -324,11 +373,15 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
     lines.push("No transcript segments recorded.");
   } else {
     for (const seg of meeting.segments) {
-      const ts = formatTimestampMmSs(seg.startMs);
-      const rawSpeaker = resolveSpeakerDisplayName(meeting.speakerNames, seg.speaker);
-      const speaker = neutralizeMarkdownText(rawSpeaker) || "Speaker";
-      const text = neutralizeMarkdownText(seg.text);
-      lines.push(`**[${ts}] ${speaker}:** ${text}`);
+      const parts = formatTranscriptLineParts({
+        startMs: seg.startMs,
+        speaker: seg.speaker,
+        speakerNames: meeting.speakerNames,
+        text: seg.text,
+      });
+      const speaker = neutralizeMarkdownText(parts.speaker) || "Speaker";
+      const text = neutralizeMarkdownText(parts.text);
+      lines.push(`**${parts.timestamp} ${speaker}:** ${text}`);
     }
   }
 

@@ -4,6 +4,7 @@ import {
   MeetingIdParamsSchema,
   type ServerWsMessage,
   type SttResult,
+  UNKNOWN_PARTIAL_SPEAKER_LABEL,
 } from "@vinxa/shared";
 import type { FastifyInstance } from "fastify";
 import type { MeetingRepository } from "../db/repository.js";
@@ -159,6 +160,9 @@ export function registerMeetingStreamRoute(
       let session: SttSession | null = null;
       let segmentIdx = existing.segments.length;
       let currentTurnId = crypto.randomUUID();
+      let lastKnownSpeaker: string | undefined;
+      const distinctProviderSpeakers = new Set<string>();
+      const segmentsPerSpeaker = new Map<string, number>();
       let finalizePromise: Promise<void> | null = null;
       let maxRecordingTimer: NodeJS.Timeout | null = null;
 
@@ -203,7 +207,14 @@ export function registerMeetingStreamRoute(
                 status: "done",
               });
               app.log.info(
-                { meetingId, state: "done", durationMs, segments: 0 },
+                {
+                  meetingId,
+                  state: "done",
+                  durationMs,
+                  segments: 0,
+                  distinctProviderSpeakerCount: distinctProviderSpeakers.size,
+                  segmentsPerSpeaker: Object.fromEntries(segmentsPerSpeaker),
+                },
                 "Meeting stream finalized without speech",
               );
             } else {
@@ -215,7 +226,14 @@ export function registerMeetingStreamRoute(
               repo.indexMeeting(meetingId);
               options.notesManager.enqueue(meetingId);
               app.log.info(
-                { meetingId, state: "finalizing", durationMs, segments: latest?.segments.length },
+                {
+                  meetingId,
+                  state: "finalizing",
+                  durationMs,
+                  segments: latest?.segments.length,
+                  distinctProviderSpeakerCount: distinctProviderSpeakers.size,
+                  segmentsPerSpeaker: Object.fromEntries(segmentsPerSpeaker),
+                },
                 "Transcript saved; notes generation queued",
               );
             }
@@ -242,7 +260,13 @@ export function registerMeetingStreamRoute(
           if (finalizePromise) {
             return;
           }
-          const speaker = normalizer.normalize(result.speaker);
+          const rawSpeaker = result.speaker?.trim();
+          const speaker = rawSpeaker
+            ? normalizer.normalize(rawSpeaker)
+            : (lastKnownSpeaker ?? UNKNOWN_PARTIAL_SPEAKER_LABEL);
+          if (rawSpeaker) {
+            lastKnownSpeaker = speaker;
+          }
           sendWs(socket, {
             type: "partial",
             id: currentTurnId,
@@ -254,7 +278,13 @@ export function registerMeetingStreamRoute(
         });
 
         sttSession.on("final", (result: SttResult) => {
+          const rawSpeaker = result.speaker?.trim();
+          if (rawSpeaker) {
+            distinctProviderSpeakers.add(rawSpeaker);
+          }
           const speaker = normalizer.normalize(result.speaker);
+          lastKnownSpeaker = speaker;
+          segmentsPerSpeaker.set(speaker, (segmentsPerSpeaker.get(speaker) ?? 0) + 1);
           const saved = repo.insertSegment({
             meetingId,
             idx: segmentIdx++,

@@ -128,3 +128,11 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
     - Repeat inside `/meetings/<id>` and verify single-meeting chat stays separate from `/dashboard` global chat.
     - Click **Clear chat**, confirm dialog specifies which thread is deleted, and confirm reload shows an empty thread.
     - Ask a global question on `/dashboard` that cites Meeting A, then permanently delete Meeting A -> verify the global chat pair referencing Meeting A is also gone after reload.
+
+## Phase 10 (Stage 1): Transcript Line Labels & Three-Speaker Verification
+
+30. **[Needs human check] Live partial & consistent `[mm:ss] Speaker:` labels across all 7 views:**
+    - Start a mock or live recording on `/record`: confirm the in-progress partial line shows a visible `Live` badge, `[mm:ss]` timestamp, and `Speaker ?:` before any speaker is detected, switching to the last known `Speaker N:` cleanly before being replaced by each finalized `[mm:ss] Speaker N:` line.
+    - Stop recording, rename `Speaker 1`, share the meeting, export Markdown and PDF, and run an Ask query: verify every finalized transcript line across `/meetings/[id]`, `/shared/<token>`, `.md`, `.pdf`, and Ask cited sources shows `[mm:ss] <Display Name>:`.
+31. **[Needs human check] Scripted three-person turn-taking test (real Deepgram):**
+    - Have three speakers take clear, full-sentence turns one at a time in front of the microphone (avoiding overlapping speech or one-word acknowledgments): verify `Speaker 1`, `Speaker 2`, and `Speaker 3` labels and inspect server finalize log counts (`distinctProviderSpeakerCount`, `segmentsPerSpeaker`).

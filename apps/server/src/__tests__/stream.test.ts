@@ -896,4 +896,111 @@ describe("WebSocket /ws/meetings/:id/stream", () => {
       await app.close();
     }
   });
+
+  it("emits Speaker ? on unknown partials until a speaker is known, keeps last known speaker, and logs finalize counts without transcript text", async () => {
+    const { dbPath, audioDir } = createTempHarness();
+    const env = parseEnv({
+      DATABASE_PATH: dbPath,
+      AUDIO_DIR: audioDir,
+      WEB_ORIGIN: "http://localhost:3000",
+      PUBLIC_BASE_URL: "http://localhost:3000",
+    });
+
+    const loggedLines: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        loggedLines.push(chunk.toString("utf8"));
+        cb();
+      },
+    });
+
+    class ScriptedSpeakerSession extends EventEmitter implements SttSession {
+      async sendAudio(): Promise<void> {}
+      emitPartial(r: SttResult) {
+        this.emit("partial", r);
+      }
+      emitFinal(r: SttResult) {
+        this.emit("final", r);
+      }
+      async close(): Promise<void> {
+        this.emit("close");
+      }
+    }
+
+    let scripted!: ScriptedSpeakerSession;
+    const app = await buildApp(env, {
+      loggerStream,
+      createSttProvider: () => ({
+        name: "fake-deepgram",
+        supportsDiarization: true,
+        async createSession() {
+          scripted = new ScriptedSpeakerSession();
+          return scripted;
+        },
+      }),
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: "127.0.0.1" });
+      const wsBase = address.replace("http://", "ws://");
+
+      const createRes = await app.inject({
+        method: "POST",
+        url: "/api/meetings",
+        payload: { consent: true, source: "mic", language: "en" },
+      });
+      const { id: meetingId } = createRes.json() as { id: string };
+
+      const client = await openWsClient(`${wsBase}/ws/meetings/${meetingId}/stream`);
+      client.ws.send(JSON.stringify({ type: "start", language: "en" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "live");
+
+      // 1. Unknown partial before any speaker is observed -> "Speaker ?"
+      scripted.emitPartial({ text: "hello", startMs: 100, endMs: 300 });
+      const firstPartial = await client.waitForMessage((m) => m.type === "partial");
+      expect(firstPartial.speaker).toBe("Speaker ?");
+
+      // 2. Final with provider speaker "2" normalizes to "Speaker 1"
+      scripted.emitFinal({
+        text: "SENSITIVE_SPOKEN_SECRET_ONE",
+        startMs: 100,
+        endMs: 900,
+        speaker: "2",
+      });
+      const firstFinal = await client.waitForMessage((m) => m.type === "final");
+      expect(firstFinal.speaker).toBe("Speaker 1");
+
+      // 3. Subsequent partial without speaker preserves last known speaker ("Speaker 1")
+      scripted.emitPartial({ text: "next...", startMs: 1000, endMs: 1200 });
+      const secondPartial = await client.waitForMessage(
+        (m) => m.type === "partial" && m.text === "next...",
+      );
+      expect(secondPartial.speaker).toBe("Speaker 1");
+
+      // 4. Another final from provider speaker "0" normalizes to "Speaker 2"
+      scripted.emitFinal({
+        text: "SENSITIVE_SPOKEN_SECRET_TWO",
+        startMs: 1300,
+        endMs: 2000,
+        speaker: "0",
+      });
+      const secondFinal = await client.waitForMessage(
+        (m) => m.type === "final" && m.text === "SENSITIVE_SPOKEN_SECRET_TWO",
+      );
+      expect(secondFinal.speaker).toBe("Speaker 2");
+
+      client.ws.send(JSON.stringify({ type: "stop" }));
+      await client.waitForMessage((m) => m.type === "status" && m.state === "done");
+      await client.waitForClose();
+
+      const allLogs = loggedLines.join("\n");
+      expect(allLogs).not.toContain("SENSITIVE_SPOKEN_SECRET_ONE");
+      expect(allLogs).not.toContain("SENSITIVE_SPOKEN_SECRET_TWO");
+      expect(allLogs).toContain('"distinctProviderSpeakerCount":2');
+      expect(allLogs).toContain('"Speaker 1":1');
+      expect(allLogs).toContain('"Speaker 2":1');
+    } finally {
+      await app.close();
+    }
+  });
 });

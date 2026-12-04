@@ -9,7 +9,7 @@ import {
   type ChatMessage,
   ChatRoleSchema,
   type DecisionRecord,
-  formatTimestampMmSs,
+  formatTranscriptLine,
   type Meeting,
   type MeetingDetail,
   type MeetingSegment,
@@ -1153,7 +1153,11 @@ export function createMeetingRepository(
             idx: row.src_idx,
             startMs: row.src_start_ms,
             speaker: row.src_display_speaker,
-            text: `[${formatTimestampMmSs(row.src_start_ms)}] ${row.src_display_speaker}: ${row.src_seg_text}`,
+            text: formatTranscriptLine({
+              startMs: row.src_start_ms,
+              speaker: row.src_display_speaker,
+              text: row.src_seg_text,
+            }),
           };
           message.sources.push(source);
         }

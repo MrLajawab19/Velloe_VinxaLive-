@@ -23,6 +23,7 @@ import {
   describeCaptureError,
   formatActiveSourceLabel,
   formatTimestampMmSs,
+  formatTranscriptLineParts,
   getApiBaseUrl,
   getConsentCopy,
   getLatencyBadgeTone,
@@ -954,24 +955,51 @@ export default function RecordPage() {
                 <p className="text-sm text-slate-500">Listening for speech...</p>
               ) : (
                 <div className="space-y-3">
-                  {finals.map((line) => (
-                    <div key={line.id} className="text-sm leading-relaxed text-slate-900">
-                      <span className="mr-2 font-mono text-xs text-slate-500">
-                        [{formatTimestampMmSs(line.startMs)}]
-                      </span>
-                      <span className="mr-2 font-semibold text-slate-800">{line.speaker}:</span>
-                      <span>{line.text}</span>
-                    </div>
-                  ))}
-                  {partial && (
-                    <div className="text-sm leading-relaxed text-slate-500 italic">
-                      <span className="mr-2 font-mono text-xs text-slate-400">
-                        [{formatTimestampMmSs(partial.startMs)}]
-                      </span>
-                      <span className="mr-2 font-medium text-slate-600">{partial.speaker}:</span>
-                      <span>{partial.text}</span>
-                    </div>
-                  )}
+                  {finals.map((line) => {
+                    const lineParts = formatTranscriptLineParts({
+                      startMs: line.startMs,
+                      speaker: line.speaker,
+                      text: line.text,
+                    });
+                    return (
+                      <div key={line.id} className="text-sm leading-relaxed text-slate-900">
+                        <span className="mr-2 font-mono text-xs text-slate-500">
+                          {lineParts.timestamp}
+                        </span>
+                        <span className="mr-2 font-semibold text-slate-800">
+                          {lineParts.speaker}:
+                        </span>
+                        <span>{lineParts.text}</span>
+                      </div>
+                    );
+                  })}
+                  {partial &&
+                    (() => {
+                      const liveParts = formatTranscriptLineParts({
+                        startMs: partial.startMs,
+                        speaker: partial.speaker,
+                        text: partial.text,
+                        isPartial: true,
+                      });
+                      return (
+                        <div className="flex flex-wrap items-baseline gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-sm leading-relaxed text-slate-700 italic">
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-amber-900 uppercase not-italic">
+                            <span
+                              className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-600"
+                              aria-hidden="true"
+                            />
+                            Live
+                          </span>
+                          <span className="font-mono text-xs text-slate-500 not-italic">
+                            {liveParts.timestamp}
+                          </span>
+                          <span className="font-semibold text-slate-700 not-italic">
+                            {liveParts.speaker}:
+                          </span>
+                          <span>{liveParts.text}</span>
+                        </div>
+                      );
+                    })()}
                 </div>
               )}
             </div>

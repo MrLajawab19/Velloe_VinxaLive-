@@ -1,4 +1,5 @@
 import {
+  formatTranscriptLine,
   type Meeting,
   type MeetingSegment,
   type NotesOutput,
@@ -34,14 +35,6 @@ export class NotesCancelledError extends Error {
   }
 }
 
-function formatSegmentMmSs(ms: number): string {
-  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
-  const totalSeconds = Math.floor(safeMs / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-}
-
 /**
  * Formats meeting segments into `[mm:ss] Speaker N: text` lines.
  */
@@ -49,7 +42,13 @@ export function formatTranscriptLines(
   segments: readonly Pick<MeetingSegment, "startMs" | "speaker" | "text">[],
 ): string {
   return segments
-    .map((seg) => `[${formatSegmentMmSs(seg.startMs)}] ${seg.speaker}: ${seg.text}`)
+    .map((seg) =>
+      formatTranscriptLine({
+        startMs: seg.startMs,
+        speaker: seg.speaker,
+        text: seg.text,
+      }),
+    )
     .join("\n");
 }
 
@@ -66,7 +65,11 @@ export function chunkTranscriptSegments(
   let currentLength = 0;
 
   for (const seg of segments) {
-    const line = `[${formatSegmentMmSs(seg.startMs)}] ${seg.speaker}: ${seg.text}`;
+    const line = formatTranscriptLine({
+      startMs: seg.startMs,
+      speaker: seg.speaker,
+      text: seg.text,
+    });
     const addedLength = currentLines.length === 0 ? line.length : line.length + 1;
 
     if (currentLines.length > 0 && currentLength + addedLength > targetChars) {

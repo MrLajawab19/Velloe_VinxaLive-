@@ -3,7 +3,8 @@ import {
   ASK_NOT_FOUND_MESSAGE,
   type AskResponse,
   type AskSource,
-  formatTimestampMmSs,
+  formatTranscriptLine,
+  formatTranscriptLineParts,
   LlmAskOutputSchema,
   type MeetingDetail,
   type MeetingSegment,
@@ -172,10 +173,20 @@ function formatAskSegmentLine(
   seg: MeetingSegment,
   speakerNames: MeetingDetail["speakerNames"],
 ): { displaySpeaker: string; line: string } {
-  const displaySpeaker = resolveSpeakerDisplayName(speakerNames, seg.speaker);
+  const parts = formatTranscriptLineParts({
+    startMs: seg.startMs,
+    speaker: seg.speaker,
+    speakerNames,
+    text: seg.text,
+  });
   return {
-    displaySpeaker,
-    line: `[${formatTimestampMmSs(seg.startMs)}] ${displaySpeaker}: ${seg.text}`,
+    displaySpeaker: parts.speaker,
+    line: formatTranscriptLine({
+      startMs: seg.startMs,
+      speaker: seg.speaker,
+      speakerNames,
+      text: seg.text,
+    }),
   };
 }
 

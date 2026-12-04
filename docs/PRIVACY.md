@@ -73,7 +73,7 @@ Triggering **Delete** (in `/dashboard`, `/meetings/[id]`, or `DELETE /api/meetin
 ## 6. Logging Policy & XSS / Injection Guards
 
 - Server logs redact `/api/shared/<token>` URLs to `/api/shared/[REDACTED]` and scrub configured authorization headers.
-- Transcript text, audio frames, Ask questions/passages/answers, LLM prompts, action-item owner names, and LLM responses are **never** written to server logs (errors log only non-sensitive metadata and `errorClass`, scrubbing any API keys).
+- Transcript text, audio frames, Ask questions/passages/answers, LLM prompts, action-item owner names, and LLM responses are **never** written to server logs (errors log only non-sensitive metadata and `errorClass`, and finalize diagnostics log only speaker/segment counts `distinctProviderSpeakerCount` and `segmentsPerSpeaker`, scrubbing any API keys).
 - All user/model strings render as React text nodes (zero `dangerouslySetInnerHTML`, enforced via ESLint `"react/no-danger": "error"` and an automated test) and Markdown/HTML syntax is neutralized on export. LLM prompts isolate transcript content and Ask questions/passages inside per-request random nonce delimiters (`<transcript-<16-hex>>`, `<question-<16-hex>>`, `<sources-<16-hex>>`).
 
 ---

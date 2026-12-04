@@ -30,7 +30,7 @@
 ## (c) 3-Minute Jury Q&A Prep (Honest Answers)
 
 1. **How is speaker labeling done? Can it get speakers wrong?**
-   - In real speech (`STT_PROVIDER=deepgram`), speaker IDs come from the speech provider's diarization (`diarize=true`), and `SpeakerNormalizer` maps each raw ID to `Speaker 1, Speaker 2, ...` in order of first appearance (defaulting to `Speaker 1` consistently if missing). Yes — if two people talk over each other or share one mic in a noisy room, diarization can merge or swap speakers; we let users rename speakers afterward on `/meetings/[id]`.
+   - In real speech (`STT_PROVIDER=deepgram`), speaker IDs come from the speech provider's live streaming diarization (`diarize=true`, routing to streaming `v1`; `diarize_model=v2` is batch-only), and `SpeakerNormalizer` maps each raw ID to `Speaker 1, Speaker 2, ...` in order of first appearance (using the last known normalized speaker or `Speaker ?` on unknown live partials, and defaulting missing finalized labels to `Speaker 1`). Yes — speaker labels can be wrong with overlapping speech, background noise, very brief interjections, or three speakers on one shared mic; users can rename any speaker afterward on `/meetings/[id]`.
 2. **What happens if the venue network or STT WebSocket drops mid-recording?**
    - `ResilientSttSession` keeps capturing audio locally in up to a 30-second (`960 KB`) ring buffer while attempting 5 exponential-backoff reconnects (`0.5s` -> `8s`). On reconnect it flushes buffered audio and offsets new timestamps monotonically. If all 5 attempts fail (or the tab closes), the app closes cleanly and preserves every finalized segment already persisted in SQLite.
 3. **Where is data stored, and do you save audio files?**

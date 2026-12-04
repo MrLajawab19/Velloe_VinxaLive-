@@ -9,6 +9,7 @@ import {
 } from "../providers/deepgram-stt.js";
 import { ResilientSttSession } from "../providers/resilient-stt.js";
 import type { SttResult } from "../providers/stt.js";
+import { SpeakerNormalizer } from "../ws/stream.js";
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0; // CONNECTING
@@ -624,5 +625,93 @@ describe("Deepgram handshake auth classification & ResilientSttSession integrati
     expect(recoveredFromNetProbe).toBe(true);
     expect(attemptsNet).toBe(3);
     await rNetReconnect.close();
+  });
+
+  it("preserves speaker ids 0, 1, and 2 across is_final chunks and maps them to three distinct Speaker N labels in order", async () => {
+    let sock!: FakeWebSocket;
+    const session = new DeepgramSttSession(
+      { language: "en" },
+      {
+        apiKey: "dg-key",
+        wsFactory: (url, protocols) => {
+          sock = new FakeWebSocket(url, protocols);
+          return sock;
+        },
+      },
+    );
+    sock.triggerOpen();
+
+    const finals: SttResult[] = [];
+    session.on("final", (r) => finals.push(r));
+
+    sock.triggerMessage({
+      type: "Results",
+      start: 0.1,
+      duration: 1.0,
+      is_final: true,
+      speech_final: false,
+      channel: {
+        alternatives: [
+          {
+            transcript: "First from zero.",
+            words: [
+              { punctuated_word: "First", start: 0.1, end: 0.3, speaker: 0 },
+              { punctuated_word: "from", start: 0.35, end: 0.5, speaker: 0 },
+              { punctuated_word: "zero.", start: 0.55, end: 0.9, speaker: 0 },
+            ],
+          },
+        ],
+      },
+    });
+
+    sock.triggerMessage({
+      type: "Results",
+      start: 1.1,
+      duration: 1.2,
+      is_final: true,
+      speech_final: false,
+      channel: {
+        alternatives: [
+          {
+            transcript: "Then speaker two joins and speaker one replies.",
+            words: [
+              { punctuated_word: "Then", start: 1.1, end: 1.3, speaker: 2 },
+              { punctuated_word: "speaker", start: 1.35, end: 1.5, speaker: 2 },
+              { punctuated_word: "two", start: 1.55, end: 1.7, speaker: 2 },
+              { punctuated_word: "and", start: 1.75, end: 1.85, speaker: 1 },
+              { punctuated_word: "one.", start: 1.9, end: 2.1, speaker: 1 },
+            ],
+          },
+        ],
+      },
+    });
+
+    sock.triggerMessage({
+      type: "Results",
+      start: 2.2,
+      duration: 0.5,
+      is_final: true,
+      speech_final: true,
+      channel: {
+        alternatives: [
+          {
+            transcript: "Back to zero.",
+            words: [{ punctuated_word: "Back", start: 2.2, end: 2.4, speaker: 0 }],
+          },
+        ],
+      },
+    });
+
+    expect(finals.map((f) => f.speaker)).toEqual(["0", "2", "1", "0"]);
+
+    const normalizer = new SpeakerNormalizer();
+    expect(finals.map((f) => normalizer.normalize(f.speaker))).toEqual([
+      "Speaker 1",
+      "Speaker 2",
+      "Speaker 3",
+      "Speaker 1",
+    ]);
+
+    await session.close();
   });
 });

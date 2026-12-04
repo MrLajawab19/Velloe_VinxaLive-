@@ -1,11 +1,16 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildMeetingMarkdown,
   formatDurationHuman,
   formatMeetingSourceDisplay,
+  formatTranscriptLine,
+  formatTranscriptLineParts,
   neutralizeMarkdownText,
   parseContentDispositionFilename,
   sanitizeExportFilename,
+  UNKNOWN_PARTIAL_SPEAKER_LABEL,
 } from "../export.js";
 import {
   sanitizeSingleLineInput,
@@ -212,5 +217,72 @@ describe("Export helpers", () => {
       speakerNames: { "Speaker 1": null },
     });
     expect(parsedNullReset.success).toBe(true);
+  });
+
+  it("formats finalized and partial transcript lines consistently with display names or Speaker ?", () => {
+    expect(
+      formatTranscriptLine({
+        startMs: 65_000,
+        speaker: "Speaker 1",
+        speakerNames: { "Speaker 1": "Priya" },
+        text: "Let's finalize this.",
+      }),
+    ).toBe("[01:05] Priya: Let's finalize this.");
+
+    expect(
+      formatTranscriptLine({
+        startMs: 5_000,
+        speaker: "Speaker 2",
+        text: "Unmapped speaker stays numbered.",
+      }),
+    ).toBe("[00:05] Speaker 2: Unmapped speaker stays numbered.");
+
+    expect(
+      formatTranscriptLineParts({
+        startMs: 12_000,
+        speaker: undefined,
+        text: "Live words...",
+        isPartial: true,
+      }),
+    ).toEqual({
+      timestamp: "[00:12]",
+      speaker: UNKNOWN_PARTIAL_SPEAKER_LABEL,
+      text: "Live words...",
+    });
+
+    expect(
+      formatTranscriptLineParts({
+        startMs: 12_000,
+        speaker: "Speaker 2",
+        text: "Live words...",
+        isPartial: true,
+      }),
+    ).toEqual({
+      timestamp: "[00:12]",
+      speaker: "Speaker 2",
+      text: "Live words...",
+    });
+  });
+
+  it("uses shared transcript line formatter in all seven transcript rendering and export places", () => {
+    const repoRoot = path.resolve(__dirname, "../../../..");
+    const transcriptFiles = [
+      "apps/web/src/app/record/page.tsx",
+      "apps/web/src/app/meetings/[id]/page.tsx",
+      "apps/web/src/app/shared/[token]/page.tsx",
+      "packages/shared/src/export.ts",
+      "apps/server/src/export/pdf.ts",
+      "apps/server/src/ask/ask.ts",
+      "apps/server/src/db/repository.ts",
+      "apps/server/src/notes/pipeline.ts",
+    ];
+
+    for (const relPath of transcriptFiles) {
+      const content = fs.readFileSync(path.join(repoRoot, relPath), "utf8");
+      expect(
+        /formatTranscriptLine(?:Parts)?\s*\(/.test(content),
+        `Expected ${relPath} to call formatTranscriptLine or formatTranscriptLineParts`,
+      ).toBe(true);
+    }
   });
 });

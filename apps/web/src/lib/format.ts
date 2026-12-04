@@ -4,7 +4,10 @@ export {
   formatMeetingSourceDisplay,
   formatSourceLabel,
   formatTimestampMmSs,
+  formatTranscriptLine,
+  formatTranscriptLineParts,
   resolveSpeakerDisplayName,
+  UNKNOWN_PARTIAL_SPEAKER_LABEL,
 } from "@vinxa/shared";
 
 const DEFAULT_API_BASE_URL = "http://localhost:4000";

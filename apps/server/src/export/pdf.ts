@@ -4,7 +4,7 @@ import {
   collapseSingleLine,
   formatDurationHuman,
   formatMeetingSourceDisplay,
-  formatTimestampMmSs,
+  formatTranscriptLineParts,
   type MeetingDetail,
   resolveSpeakerDisplayName,
 } from "@vinxa/shared";
@@ -448,11 +448,14 @@ export async function generateMeetingPdfBuffer(
     });
   } else {
     for (const seg of meeting.segments) {
-      const ts = formatTimestampMmSs(seg.startMs);
-      const displaySpeaker =
-        collapseSingleLine(resolveSpeakerDisplayName(meeting.speakerNames, seg.speaker)) ||
-        "Speaker";
-      const lineText = `[${ts}] ${displaySpeaker}: ${seg.text}`;
+      const parts = formatTranscriptLineParts({
+        startMs: seg.startMs,
+        speaker: seg.speaker,
+        speakerNames: meeting.speakerNames,
+        text: seg.text,
+      });
+      const displaySpeaker = collapseSingleLine(parts.speaker) || "Speaker";
+      const lineText = `${parts.timestamp} ${displaySpeaker}: ${parts.text}`;
       writeStyledRuns(lineText, {
         fontSize: 10.5,
         color: "#111827",

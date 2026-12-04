@@ -1,7 +1,7 @@
 import {
   formatDurationHuman,
   formatMeetingSourceDisplay,
-  formatTimestampMmSs,
+  formatTranscriptLineParts,
   resolveSpeakerDisplayName,
 } from "@vinxa/shared";
 import type { Metadata } from "next";
@@ -152,14 +152,19 @@ export default async function SharedMeetingPage({
           ) : (
             <div className="mt-4 space-y-3">
               {meeting.segments.map((seg) => {
-                const displaySpeaker = resolveSpeakerDisplayName(meeting.speakerNames, seg.speaker);
+                const lineParts = formatTranscriptLineParts({
+                  startMs: seg.startMs,
+                  speaker: seg.speaker,
+                  speakerNames: meeting.speakerNames,
+                  text: seg.text,
+                });
                 return (
                   <div key={seg.id} className="text-sm leading-relaxed text-slate-900">
                     <span className="mr-2 font-mono text-xs text-slate-500">
-                      [{formatTimestampMmSs(seg.startMs)}]
+                      {lineParts.timestamp}
                     </span>
-                    <span className="mr-2 font-semibold text-slate-800">{displaySpeaker}:</span>
-                    <span>{seg.text}</span>
+                    <span className="mr-2 font-semibold text-slate-800">{lineParts.speaker}:</span>
+                    <span>{lineParts.text}</span>
                   </div>
                 );
               })}
