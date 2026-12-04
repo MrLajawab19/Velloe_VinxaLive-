@@ -146,6 +146,16 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 7,
+    name: "add_transcript_translation",
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE segments ADD COLUMN text_en TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN translation_status TEXT NULL;
+      `);
+    },
+  },
 ];
 
 /**

@@ -1,8 +1,10 @@
 import {
   formatNotesLanguageLabel,
   formatSpokenLanguageLabel,
+  hasCompleteEnglishTranslation,
   type MeetingDetail,
   type MeetingSource,
+  type TranscriptExportMode,
 } from "./meeting.js";
 
 const WINDOWS_RESERVED_NAMES = new Set([
@@ -314,7 +316,10 @@ export function parseContentDispositionFilename(
 /**
  * Builds neutralized, structured Markdown export content for a meeting.
  */
-export function buildMeetingMarkdown(meeting: MeetingDetail): string {
+export function buildMeetingMarkdown(
+  meeting: MeetingDetail,
+  options: { transcriptMode?: TranscriptExportMode } = {},
+): string {
   const safeTitle = neutralizeMarkdownText(meeting.title) || "Untitled meeting";
   const dateDisplay = collapseSingleLine(meeting.startedAt);
   const durationDisplay = formatDurationHuman(meeting.durationMs);
@@ -323,6 +328,15 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
     collapseSingleLine(formatSpokenLanguageLabel(meeting.language)) || "unknown";
   const notesLanguageDisplay =
     collapseSingleLine(formatNotesLanguageLabel(meeting.notesLanguage ?? "en")) || "English";
+  const hasFullTranslation = hasCompleteEnglishTranslation(meeting);
+  const effectiveTranscriptMode: TranscriptExportMode =
+    options.transcriptMode === "en" && hasFullTranslation
+      ? "en"
+      : options.transcriptMode === undefined && hasFullTranslation
+        ? "en"
+        : "original";
+  const transcriptLabel =
+    effectiveTranscriptMode === "en" ? "English translation" : "Original (as spoken)";
 
   const lines: string[] = [
     ...(meeting.isDemo ? ["Demo recording (simulated conversation)", ""] : []),
@@ -333,6 +347,7 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
     `- **Source:** ${neutralizeMarkdownText(sourceDisplay)}`,
     `- **Language:** ${neutralizeMarkdownText(languageDisplay)}`,
     `- **Notes language:** ${neutralizeMarkdownText(notesLanguageDisplay)}`,
+    `- **Transcript:** ${transcriptLabel}`,
     "",
     "## Summary",
     "",
@@ -382,11 +397,12 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
     lines.push("No transcript segments recorded.");
   } else {
     for (const seg of meeting.segments) {
+      const segText = effectiveTranscriptMode === "en" ? (seg.textEn ?? seg.text) : seg.text;
       const parts = formatTranscriptLineParts({
         startMs: seg.startMs,
         speaker: seg.speaker,
         speakerNames: meeting.speakerNames,
-        text: seg.text,
+        text: segText,
       });
       const speaker = neutralizeMarkdownText(parts.speaker) || "Speaker";
       const text = neutralizeMarkdownText(parts.text);

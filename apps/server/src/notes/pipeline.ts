@@ -8,6 +8,7 @@ import {
 } from "@vinxa/shared";
 import type { MeetingRepository } from "../db/repository.js";
 import type { LlmProvider } from "../providers/llm.js";
+import type { TranslationJobManager } from "../translation/pipeline.js";
 import {
   buildChunkPrompts,
   buildMergePrompts,
@@ -408,6 +409,7 @@ export async function generateMeetingNotes(
 export interface NotesJobManagerOptions {
   repo: MeetingRepository;
   getLlmProvider: (meeting: Pick<Meeting, "isDemo">) => LlmProvider;
+  translationManager?: TranslationJobManager;
   isDbOpen: () => boolean;
   logger?: NotesAttemptLogger;
   maxConcurrency?: number;
@@ -542,6 +544,9 @@ export class NotesJobManager {
         return;
       }
 
+      const shouldAutoEnqueueTranslation =
+        requestedNotesLanguage === undefined || detail.summary === null;
+
       const targetNotesLanguage = requestedNotesLanguage ?? detail.notesLanguage;
       const llm = this.options.getLlmProvider(detail);
       const result = await generateMeetingNotes({
@@ -573,6 +578,24 @@ export class NotesJobManager {
         status: "done",
         notesLanguage: targetNotesLanguage,
       });
+
+      const afterNotes = this.options.repo.getMeeting(meetingId);
+      if (afterNotes && !isStale() && this.options.translationManager) {
+        if (
+          afterNotes.language === "en" ||
+          afterNotes.isDemo ||
+          llm.name === "mock" ||
+          afterNotes.segments.length === 0
+        ) {
+          if (afterNotes.translationStatus === null) {
+            this.options.repo.setTranslationStatus(meetingId, "skipped");
+          }
+        } else if (afterNotes.translationStatus === null && shouldAutoEnqueueTranslation) {
+          if (this.options.repo.setTranslationStatus(meetingId, "pending")) {
+            this.options.translationManager.enqueue(meetingId);
+          }
+        }
+      }
 
       this.options.logger?.info(
         {

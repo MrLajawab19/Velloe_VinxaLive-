@@ -3,11 +3,12 @@ import {
   formatMeetingSourceDisplay,
   formatNotesLanguageLabel,
   formatSpokenLanguageLabel,
-  formatTranscriptLineParts,
+  hasCompleteEnglishTranslation,
   resolveSpeakerDisplayName,
 } from "@vinxa/shared";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { SharedTranscriptView } from "../../../components/SharedTranscriptView";
 import { fetchSharedMeetingByToken } from "../../../lib/server-api";
 
 export const dynamic = "force-dynamic";
@@ -149,32 +150,12 @@ export default async function SharedMeetingPage({
           </>
         )}
 
-        <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-          <h2 className="text-lg font-semibold text-slate-900">Transcript</h2>
-          {meeting.segments.length === 0 ? (
-            <p className="mt-3 text-sm text-slate-500">No transcript segments saved.</p>
-          ) : (
-            <div className="mt-4 space-y-3">
-              {meeting.segments.map((seg) => {
-                const lineParts = formatTranscriptLineParts({
-                  startMs: seg.startMs,
-                  speaker: seg.speaker,
-                  speakerNames: meeting.speakerNames,
-                  text: seg.text,
-                });
-                return (
-                  <div key={seg.id} className="text-sm leading-relaxed text-slate-900">
-                    <span className="mr-2 font-mono text-xs text-slate-500">
-                      {lineParts.timestamp}
-                    </span>
-                    <span className="mr-2 font-semibold text-slate-800">{lineParts.speaker}:</span>
-                    <span>{lineParts.text}</span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+        <SharedTranscriptView
+          segments={meeting.segments}
+          speakerNames={meeting.speakerNames}
+          hasCompleteTranslation={hasCompleteEnglishTranslation(meeting)}
+          translationStatus={meeting.translationStatus}
+        />
       </article>
     </main>
   );

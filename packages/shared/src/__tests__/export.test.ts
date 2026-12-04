@@ -33,6 +33,7 @@ function makeSampleMeeting(overrides: Partial<MeetingDetail> = {}): MeetingDetai
     summary: "Reviewed milestones and assigned launch checks.",
     lastNotesError: null,
     speakerRefinement: null,
+    translationStatus: null,
     notesLanguage: "en",
     shareToken: null,
     audioPath: null,
@@ -46,6 +47,7 @@ function makeSampleMeeting(overrides: Partial<MeetingDetail> = {}): MeetingDetai
         startMs: 0,
         endMs: 4000,
         text: "Welcome everyone to the sync.",
+        textEn: null,
       },
       {
         id: "seg-2",
@@ -55,6 +57,7 @@ function makeSampleMeeting(overrides: Partial<MeetingDetail> = {}): MeetingDetai
         startMs: 65_000,
         endMs: 70_000,
         text: "Release checklist is ready.",
+        textEn: null,
       },
     ],
     decisions: [{ id: "d-1", meetingId: "m-1", text: "Ship Friday morning." }],
@@ -273,7 +276,7 @@ describe("Export helpers", () => {
     const transcriptFiles = [
       "apps/web/src/app/record/page.tsx",
       "apps/web/src/app/meetings/[id]/page.tsx",
-      "apps/web/src/app/shared/[token]/page.tsx",
+      "apps/web/src/components/SharedTranscriptView.tsx",
       "packages/shared/src/export.ts",
       "apps/server/src/export/pdf.ts",
       "apps/server/src/ask/ask.ts",

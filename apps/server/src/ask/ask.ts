@@ -138,18 +138,22 @@ export function buildAskFtsQuery(tokens: readonly string[]): string | null {
 }
 
 /**
- * Scores a transcript segment + display speaker against extracted question tokens.
+ * Scores a transcript segment + optional English translation + display speaker against extracted question tokens.
  * Tokens with 4+ codepoints match by prefix; shorter tokens require exact word equality.
  */
 export function scoreSegmentOverlap(
   segmentText: string,
   displaySpeaker: string,
   questionTokens: readonly string[],
+  translatedText?: string | null,
 ): number {
   if (questionTokens.length === 0) {
     return 0;
   }
-  const segmentWords = tokenizeAskWords(`${displaySpeaker} ${segmentText}`);
+  const combined = translatedText?.trim()
+    ? `${displaySpeaker} ${segmentText} ${translatedText}`
+    : `${displaySpeaker} ${segmentText}`;
+  const segmentWords = tokenizeAskWords(combined);
   if (segmentWords.length === 0) {
     return 0;
   }
@@ -173,11 +177,16 @@ function formatAskSegmentLine(
   seg: MeetingSegment,
   speakerNames: MeetingDetail["speakerNames"],
 ): { displaySpeaker: string; line: string } {
+  const translated = seg.textEn?.trim();
+  const displayText =
+    translated && translated !== seg.text.trim()
+      ? `${seg.text} [English translation: ${translated}]`
+      : seg.text;
   const parts = formatTranscriptLineParts({
     startMs: seg.startMs,
     speaker: seg.speaker,
     speakerNames,
-    text: seg.text,
+    text: displayText,
   });
   return {
     displaySpeaker: parts.speaker,
@@ -185,7 +194,7 @@ function formatAskSegmentLine(
       startMs: seg.startMs,
       speaker: seg.speaker,
       speakerNames,
-      text: seg.text,
+      text: displayText,
     }),
   };
 }
@@ -378,7 +387,12 @@ export function retrieveAskPassages(
     const hits: ScoredSegmentHit[] = [];
     for (let pos = 0; pos < formatted.length; pos += 1) {
       const item = formatted[pos]!;
-      const score = scoreSegmentOverlap(item.seg.text, item.displaySpeaker, tokens);
+      const score = scoreSegmentOverlap(
+        item.seg.text,
+        item.displaySpeaker,
+        tokens,
+        item.seg.textEn,
+      );
       if (score > 0) {
         hits.push({ meeting, meetingRank: 0, pos, score });
       }
@@ -417,7 +431,7 @@ export function retrieveAskPassages(
     for (let pos = 0; pos < meeting.segments.length; pos += 1) {
       const seg = meeting.segments[pos]!;
       const displaySpeaker = resolveSpeakerDisplayName(meeting.speakerNames, seg.speaker);
-      const score = scoreSegmentOverlap(seg.text, displaySpeaker, tokens);
+      const score = scoreSegmentOverlap(seg.text, displaySpeaker, tokens, seg.textEn);
       if (score > 0) {
         allHits.push({ meeting, meetingRank: rank, pos, score });
       }

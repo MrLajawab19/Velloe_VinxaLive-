@@ -23,6 +23,7 @@ import {
   REFINEMENT_BYTES_PER_SECOND,
   SpeakerRefinementManager,
 } from "./stt/refinement.js";
+import { TranslationJobManager } from "./translation/pipeline.js";
 import { registerMeetingStreamRoute } from "./ws/stream.js";
 
 export interface BuildAppOptions {
@@ -34,9 +35,15 @@ export interface BuildAppOptions {
   createRefinementClient?: (env: ServerEnv) => SpeakerRefinementClient | null;
   notesManager?: NotesJobManager;
   refinementManager?: SpeakerRefinementManager;
+  translationManager?: TranslationJobManager;
   runStartupNotes?: boolean;
   notesAttemptTimeoutMs?: number;
   notesMaxConcurrency?: number;
+  translationAttemptTimeoutMs?: number;
+  translationMaxConcurrency?: number;
+  translationMaxBatchChars?: number;
+  translateNow?: () => number;
+  translateRateLimitMax?: number;
   refinementAttemptTimeoutMs?: number;
   refinementMaxConcurrency?: number;
   maxRefinementSessionBytes?: number;
@@ -99,11 +106,24 @@ export async function buildApp(
       createSttProvider: options.createSttProvider,
       createLlmProvider: options.createLlmProvider,
     });
+  const translationManager =
+    options.translationManager ??
+    new TranslationJobManager({
+      repo,
+      getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
+      isDbOpen: () => db.open,
+      logger: app.log,
+      attemptTimeoutMs: options.translationAttemptTimeoutMs,
+      maxConcurrency: options.translationMaxConcurrency,
+      maxBatchChars: options.translationMaxBatchChars,
+    });
+
   const notesManager =
     options.notesManager ??
     new NotesJobManager({
       repo,
       getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
+      translationManager,
       isDbOpen: () => db.open,
       logger: app.log,
       attemptTimeoutMs: options.notesAttemptTimeoutMs,
@@ -203,6 +223,10 @@ export async function buildApp(
     publicBaseUrl: env.PUBLIC_BASE_URL,
     notesManager,
     refinementManager,
+    translationManager,
+    getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
+    translateNow: options.translateNow,
+    translateRateLimitMax: options.translateRateLimitMax,
     isStreamActive: (meetingId) => isStreamActive(meetingId),
     disabledSpokenLanguages: options.disabledSpokenLanguages,
   });
@@ -225,11 +249,12 @@ export async function buildApp(
   });
   isStreamActive = streamHandle.isStreamActive;
 
-  // Wait for active WS finalizations, abort/drain refinement jobs and release audio buffers,
-  // drain/abort pending notes jobs up to 10s, and only then close SQLite.
+  // Wait for active WS finalizations, abort/drain refinement, notes, and translation jobs up to 10s,
+  // and only then close SQLite.
   app.addHook("onClose", async () => {
     await refinementManager.shutdown(10_000);
     await notesManager.shutdown(10_000);
+    await translationManager.shutdown(10_000);
     if (ownsDb && db.open) {
       db.close();
     }

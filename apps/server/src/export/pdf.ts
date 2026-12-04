@@ -7,9 +7,11 @@ import {
   formatNotesLanguageLabel,
   formatSpokenLanguageLabel,
   formatTranscriptLineParts,
+  hasCompleteEnglishTranslation,
   isPdfNotesLanguageSupported,
   type MeetingDetail,
   resolveSpeakerDisplayName,
+  type TranscriptExportMode,
 } from "@vinxa/shared";
 import PDFDocument from "pdfkit";
 import { REPO_ROOT } from "../env.js";
@@ -58,6 +60,7 @@ export interface GeneratePdfLogger {
 export interface GeneratePdfOptions {
   fontDir?: string;
   compress?: boolean;
+  transcriptMode?: TranscriptExportMode;
   logger?: GeneratePdfLogger;
   onRenderText?: (text: string, script: FontScript) => void;
   onPageFooter?: (pageNumber: number, totalPages: number) => void;
@@ -372,6 +375,16 @@ export async function generateMeetingPdfBuffer(
     paragraphGap: 6,
   });
 
+  const hasFullTranslation = hasCompleteEnglishTranslation(meeting);
+  const effectiveTranscriptMode: TranscriptExportMode =
+    options.transcriptMode === "en" && hasFullTranslation
+      ? "en"
+      : options.transcriptMode === undefined && hasFullTranslation
+        ? "en"
+        : "original";
+  const transcriptLabel =
+    effectiveTranscriptMode === "en" ? "English translation" : "Original (as spoken)";
+
   // Metadata
   const metadataLines = [
     `Date: ${collapseSingleLine(meeting.startedAt)}`,
@@ -379,6 +392,7 @@ export async function generateMeetingPdfBuffer(
     `Source: ${formatMeetingSourceDisplay(meeting.source, meeting.isDemo)}`,
     `Language: ${collapseSingleLine(formatSpokenLanguageLabel(meeting.language)) || "unknown"}`,
     `Notes language: ${collapseSingleLine(formatNotesLanguageLabel(meeting.notesLanguage ?? "en")) || "English"}`,
+    `Transcript: ${transcriptLabel}`,
   ];
   for (const meta of metadataLines) {
     writeStyledRuns(meta, {
@@ -466,11 +480,12 @@ export async function generateMeetingPdfBuffer(
     });
   } else {
     for (const seg of meeting.segments) {
+      const segText = effectiveTranscriptMode === "en" ? (seg.textEn ?? seg.text) : seg.text;
       const parts = formatTranscriptLineParts({
         startMs: seg.startMs,
         speaker: seg.speaker,
         speakerNames: meeting.speakerNames,
-        text: seg.text,
+        text: segText,
       });
       const displaySpeaker = collapseSingleLine(parts.speaker) || "Speaker";
       const lineText = `${parts.timestamp} ${displaySpeaker}: ${parts.text}`;

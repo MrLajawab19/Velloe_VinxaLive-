@@ -72,7 +72,7 @@ By default, `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` require zero API keys.
 Set credentials in `.env` (never commit `.env`):
 
 - **Speech-to-Text (`STT_PROVIDER=deepgram`):** Set `STT_API_KEY=<your Deepgram key>`. Uses Deepgram `/v1/listen` (`nova-3`, 16 kHz linear16, diarization, interim results) plus optional post-recording batch diarization (`SPEAKER_REFINEMENT=auto|off`, default `auto`, using `diarize_model=v2` with automatic HTTP `400` fallback to `diarize=true`).
-- **Notes LLM (`LLM_PROVIDER=gemini | openai | anthropic`):** Set `LLM_API_KEY=<your key>`, set `LLM_MODEL=<model id from your provider's docs>`, and optionally override `LLM_ENDPOINT`.
+- **Notes LLM (`LLM_PROVIDER=gemini | openai | anthropic`):** Set `LLM_API_KEY=<your key>`, set `LLM_MODEL=<model id from your provider's docs>`, and optionally override `LLM_ENDPOINT`. Used for structured notes, grounded Ask Q&A, and optional post-notes English transcript translation for non-English meetings (`hi` / `multi`, skipped automatically for English, mock, and Demo Mode).
 - **Credit & RAM safety caps:** `MAX_RECORDING_MINUTES` (default `120`, range `1`–`600`); for post-recording refinement (`SPEAKER_REFINEMENT=auto`), server processes hold 16 kHz mono PCM16 frames strictly in memory (**~1.9 MB/min**) up to `SPEAKER_REFINEMENT_MAX_MINUTES` (default `30`) per session and `SPEAKER_REFINEMENT_MAX_TOTAL_MB` (default `256`) globally, releasing memory immediately when refinement completes, skips, fails, or cancels.
 
 Before recording with real keys, smoke-check connectivity safely (prints `OK` or `FAIL (<errorClass>)` without leaking keys):

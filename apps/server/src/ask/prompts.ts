@@ -34,7 +34,7 @@ export const ASK_STOPWORDS: ReadonlySet<string> = new Set([
 ]);
 
 export const ASK_GROUNDING_RULES =
-  "Answer ONLY using information explicitly stated in the provided transcript sources. Never use outside knowledge. Never invent names, dates, numbers, decisions, or facts. If the sources do not contain the answer, return found: false, an empty answer string, and an empty citedSourceIds array. Every claim in your answer must cite at least one provided sourceId in citedSourceIds. Answer concisely in the same language as the question.";
+  'Answer ONLY using information explicitly stated in the provided transcript sources. Never use outside knowledge. Never invent names, dates, numbers, decisions, or facts. When a source includes an "[English translation: ...]" annotation, treat it as an AI-translated rendering of the preceding spoken text rather than an exact original quote. If the sources do not contain the answer, return found: false, an empty answer string, and an empty citedSourceIds array. Every claim in your answer must cite at least one provided sourceId in citedSourceIds. Answer concisely in the same language as the question.';
 
 export const ASK_SYSTEM_PROMPT_TEMPLATE = `You are a grounded meeting Q&A assistant.
 Return strict JSON matching:

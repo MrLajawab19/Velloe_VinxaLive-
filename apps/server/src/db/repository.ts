@@ -26,6 +26,8 @@ import {
   type SpeakerNameMap,
   type SpeakerRefinementStatus,
   SpeakerRefinementStatusSchema,
+  type TranslationStatus,
+  TranslationStatusSchema,
 } from "@vinxa/shared";
 import type Database from "better-sqlite3";
 import { resolveRepoPath } from "./connection.js";
@@ -55,6 +57,7 @@ interface RawMeetingRow {
   summary: string | null;
   last_notes_error: string | null;
   speaker_refinement: string | null;
+  translation_status?: string | null;
   share_token: string | null;
   audio_path: string | null;
   created_at: string;
@@ -68,6 +71,7 @@ interface RawSegmentRow {
   start_ms: number;
   end_ms: number;
   text: string;
+  text_en?: string | null;
 }
 
 interface RawDecisionRow {
@@ -153,6 +157,9 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     speakerRefinement: row.speaker_refinement
       ? SpeakerRefinementStatusSchema.parse(row.speaker_refinement)
       : null,
+    translationStatus: row.translation_status
+      ? TranslationStatusSchema.parse(row.translation_status)
+      : null,
     shareToken: row.share_token,
     audioPath: row.audio_path,
     createdAt: row.created_at,
@@ -168,6 +175,7 @@ function mapSegmentRow(row: RawSegmentRow): MeetingSegment {
     startMs: row.start_ms,
     endMs: row.end_ms,
     text: row.text,
+    textEn: row.text_en ?? null,
   };
 }
 
@@ -291,6 +299,12 @@ export type ApplyRefinedSpeakersResult =
   | { outcome: "not_pending" }
   | { outcome: "missing" };
 
+export type ApplyTranslatedSegmentsResult =
+  | { outcome: "done" }
+  | { outcome: "not_pending" }
+  | { outcome: "missing" }
+  | { outcome: "mismatch" };
+
 export interface StaleRecoveryResult {
   recoveredCount: number;
   notesPendingIds: string[];
@@ -319,6 +333,12 @@ export interface MeetingRepository {
     meetingId: string,
     updates: ReadonlyArray<{ id: string; speaker: string }>,
   ): ApplyRefinedSpeakersResult;
+  setTranslationStatus(meetingId: string, status: TranslationStatus): boolean;
+  applyTranslatedSegments(
+    meetingId: string,
+    updates: ReadonlyArray<{ idx: number; textEn: string }>,
+  ): ApplyTranslatedSegmentsResult;
+  recordTranslationFailure(meetingId: string): boolean;
   recoverStaleMeetings(): StaleRecoveryResult;
   setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null;
   recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null;
@@ -575,7 +595,8 @@ export function createMeetingRepository(
       sm.title AS src_meeting_title,
       seg.start_ms AS src_start_ms,
       COALESCE(sn.display_name, seg.speaker) AS src_display_speaker,
-      seg.text AS src_seg_text
+      seg.text AS src_seg_text,
+      seg.text_en AS src_seg_text_en
     FROM recent r
     LEFT JOIN chat_message_sources src ON src.message_id = r.id
     LEFT JOIN meetings sm ON sm.id = src.meeting_id AND sm.is_demo = 0
@@ -609,7 +630,8 @@ export function createMeetingRepository(
       sm.title AS src_meeting_title,
       seg.start_ms AS src_start_ms,
       COALESCE(sn.display_name, seg.speaker) AS src_display_speaker,
-      seg.text AS src_seg_text
+      seg.text AS src_seg_text,
+      seg.text_en AS src_seg_text_en
     FROM recent r
     LEFT JOIN chat_message_sources src ON src.message_id = r.id
     LEFT JOIN meetings sm ON sm.id = src.meeting_id AND sm.is_demo = 0
@@ -636,6 +658,22 @@ export function createMeetingRepository(
 
   const stmtUpdateSegmentSpeaker = db.prepare(`
     UPDATE segments SET speaker = ? WHERE id = ? AND meeting_id = ?
+  `);
+
+  const stmtSetTranslationStatus = db.prepare(`
+    UPDATE meetings SET translation_status = ? WHERE id = ?
+  `);
+
+  const stmtRecordTranslationFailure = db.prepare(`
+    UPDATE meetings SET translation_status = 'failed' WHERE id = ? AND translation_status = 'pending'
+  `);
+
+  const stmtResetPendingTranslations = db.prepare(`
+    UPDATE meetings SET translation_status = 'failed' WHERE translation_status = 'pending'
+  `);
+
+  const stmtUpdateSegmentTranslation = db.prepare(`
+    UPDATE segments SET text_en = ? WHERE meeting_id = ? AND idx = ?
   `);
 
   const stmtFindStaleMeetings = db.prepare(`
@@ -682,7 +720,7 @@ export function createMeetingRepository(
     }
 
     const segmentsText = (stmtGetSegments.all(meetingId) as RawSegmentRow[])
-      .map((s) => s.text)
+      .map((s) => (s.text_en ? `${s.text} ${s.text_en}` : s.text))
       .join(" ");
     const decisionsText = (stmtGetDecisions.all(meetingId) as RawDecisionRow[])
       .map((d) => d.text)
@@ -837,6 +875,7 @@ export function createMeetingRepository(
         startMs: input.startMs,
         endMs: input.endMs,
         text: input.text,
+        textEn: null,
       };
     },
 
@@ -913,6 +952,63 @@ export function createMeetingRepository(
       return tx();
     },
 
+    setTranslationStatus(meetingId: string, status: TranslationStatus): boolean {
+      const parsed = TranslationStatusSchema.parse(status);
+      const info = stmtSetTranslationStatus.run(parsed, meetingId);
+      return info.changes > 0;
+    },
+
+    applyTranslatedSegments(
+      meetingId: string,
+      updates: ReadonlyArray<{ idx: number; textEn: string }>,
+    ): ApplyTranslatedSegmentsResult {
+      const tx = db.transaction((): ApplyTranslatedSegmentsResult => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return { outcome: "missing" };
+        }
+        if (existing.translation_status !== "pending") {
+          return { outcome: "not_pending" };
+        }
+
+        const currentSegments = stmtGetSegments.all(meetingId) as RawSegmentRow[];
+        if (currentSegments.length === 0 || updates.length !== currentSegments.length) {
+          return { outcome: "mismatch" };
+        }
+
+        const updateByIdx = new Map<number, string>();
+        for (const item of updates) {
+          if (updateByIdx.has(item.idx)) {
+            return { outcome: "mismatch" };
+          }
+          updateByIdx.set(item.idx, item.textEn);
+        }
+
+        for (const seg of currentSegments) {
+          const translated = updateByIdx.get(seg.idx);
+          if (translated === undefined) {
+            return { outcome: "mismatch" };
+          }
+          if (seg.text.trim().length > 0 && translated.trim().length === 0) {
+            return { outcome: "mismatch" };
+          }
+        }
+
+        for (const seg of currentSegments) {
+          stmtUpdateSegmentTranslation.run(updateByIdx.get(seg.idx)!, meetingId, seg.idx);
+        }
+        stmtSetTranslationStatus.run("done", meetingId);
+        indexMeetingInternal(meetingId);
+        return { outcome: "done" };
+      });
+      return tx();
+    },
+
+    recordTranslationFailure(meetingId: string): boolean {
+      const info = stmtRecordTranslationFailure.run(meetingId);
+      return info.changes > 0;
+    },
+
     recoverStaleMeetings(): StaleRecoveryResult {
       const tx = db.transaction((): StaleRecoveryResult => {
         const stale = stmtFindStaleMeetings.all() as Array<{
@@ -923,6 +1019,7 @@ export function createMeetingRepository(
           summary: string | null;
           speaker_refinement: string | null;
         }>;
+        const resetTranslationChanges = stmtResetPendingTranslations.run().changes;
         const notesPendingIds: string[] = [];
 
         for (const row of stale) {
@@ -971,7 +1068,8 @@ export function createMeetingRepository(
           }
         }
 
-        return { recoveredCount: stale.length, notesPendingIds };
+        const extraTranslationRecovered = stale.length === 0 ? resetTranslationChanges : 0;
+        return { recoveredCount: stale.length + extraTranslationRecovered, notesPendingIds };
       });
       return tx();
     },
@@ -1111,6 +1209,7 @@ export function createMeetingRepository(
         isDemo: detail.isDemo,
         language: detail.language,
         notesLanguage: detail.notesLanguage,
+        translationStatus: detail.translationStatus,
         startedAt: detail.startedAt,
         endedAt: detail.endedAt,
         durationMs: detail.durationMs,
@@ -1226,6 +1325,7 @@ export function createMeetingRepository(
         src_start_ms: number | null;
         src_display_speaker: string | null;
         src_seg_text: string | null;
+        src_seg_text_en: string | null;
       }>;
 
       const byId = new Map<string, ChatMessage>();
@@ -1255,6 +1355,11 @@ export function createMeetingRepository(
           row.src_display_speaker !== null &&
           row.src_seg_text !== null
         ) {
+          const translated = row.src_seg_text_en?.trim();
+          const sourceText =
+            translated && translated !== row.src_seg_text.trim()
+              ? `${row.src_seg_text} [English translation: ${translated}]`
+              : row.src_seg_text;
           const source: AskSource = {
             sourceId: row.source_id,
             meetingId: row.src_meeting_id,
@@ -1265,7 +1370,7 @@ export function createMeetingRepository(
             text: formatTranscriptLine({
               startMs: row.src_start_ms,
               speaker: row.src_display_speaker,
-              text: row.src_seg_text,
+              text: sourceText,
             }),
           };
           message.sources.push(source);

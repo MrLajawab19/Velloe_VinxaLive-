@@ -38,6 +38,7 @@ export const MeetingSegmentSchema = z.object({
   startMs: z.number().nonnegative(),
   endMs: z.number().nonnegative(),
   text: z.string(),
+  textEn: z.string().nullable().default(null),
 });
 export type MeetingSegment = z.infer<typeof MeetingSegmentSchema>;
 
@@ -125,6 +126,46 @@ export function sanitizeSingleLineInput(raw: string): string {
 
 export const SpeakerRefinementStatusSchema = z.enum(["pending", "done", "skipped", "failed"]);
 export type SpeakerRefinementStatus = z.infer<typeof SpeakerRefinementStatusSchema>;
+
+export const TranslationStatusSchema = z.enum(["pending", "done", "skipped", "failed"]);
+export type TranslationStatus = z.infer<typeof TranslationStatusSchema>;
+
+export const TranscriptExportModeSchema = z.enum(["en", "original"]);
+export type TranscriptExportMode = z.infer<typeof TranscriptExportModeSchema>;
+
+export const ExportTranscriptQuerySchema = z.object({
+  transcript: TranscriptExportModeSchema.optional(),
+});
+export type ExportTranscriptQuery = z.infer<typeof ExportTranscriptQuerySchema>;
+
+export const TranslationBatchItemSchema = z.object({
+  idx: z.number().int().nonnegative(),
+  textEn: z.string().trim(),
+});
+export type TranslationBatchItem = z.infer<typeof TranslationBatchItemSchema>;
+
+export const TranslationBatchOutputSchema = z.object({
+  translations: z.array(TranslationBatchItemSchema),
+});
+export type TranslationBatchOutput = z.infer<typeof TranslationBatchOutputSchema>;
+
+export const TranslateMeetingResponseSchema = z.object({
+  id: z.string().min(1),
+  translationStatus: z.literal("pending"),
+});
+export type TranslateMeetingResponse = z.infer<typeof TranslateMeetingResponseSchema>;
+
+export function hasCompleteEnglishTranslation(meeting: {
+  translationStatus?: TranslationStatus | null;
+  segments: readonly Pick<MeetingSegment, "text" | "textEn">[];
+}): boolean {
+  if (meeting.translationStatus !== "done" || meeting.segments.length === 0) {
+    return false;
+  }
+  return meeting.segments.every(
+    (seg) => !seg.text.trim() || (seg.textEn !== null && seg.textEn.trim().length > 0),
+  );
+}
 
 export const SPOKEN_LANGUAGES = ["en", "hi", "multi"] as const;
 export const SpokenLanguageSchema = z.enum(SPOKEN_LANGUAGES);
@@ -325,6 +366,7 @@ export const MeetingSchema = z.object({
   summary: z.string().nullable(),
   lastNotesError: z.string().nullable().default(null),
   speakerRefinement: SpeakerRefinementStatusSchema.nullable().default(null),
+  translationStatus: TranslationStatusSchema.nullable().default(null),
   shareToken: z.string().nullable(),
   audioPath: z.string().nullable(),
   createdAt: z.string().min(1),
@@ -513,6 +555,7 @@ export const SharedMeetingViewSchema = z.object({
   isDemo: z.boolean().default(false),
   language: z.string().min(1),
   notesLanguage: NotesLanguageSchema.default("en"),
+  translationStatus: TranslationStatusSchema.nullable().default(null),
   startedAt: z.string().min(1),
   endedAt: z.string().nullable(),
   durationMs: z.number().nonnegative().nullable(),

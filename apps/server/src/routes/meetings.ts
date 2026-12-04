@@ -2,7 +2,9 @@ import {
   type ApiError,
   buildMeetingMarkdown,
   CreateMeetingBodySchema,
+  ExportTranscriptQuerySchema,
   formatNotesLanguageLabel,
+  hasCompleteEnglishTranslation,
   isPdfNotesLanguageSupported,
   type LanguagesResponse,
   MeetingIdParamsSchema,
@@ -16,14 +18,18 @@ import {
   SPOKEN_LANGUAGE_META,
   SPOKEN_LANGUAGES,
   type SpokenLanguage,
+  type TranscriptExportMode,
   UpdateMeetingBodySchema,
 } from "@vinxa/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodError } from "zod";
+import { AskRateLimiter } from "../ask/ask.js";
 import { type MeetingRepository, MeetingValidationError } from "../db/repository.js";
 import { generateMeetingPdfBuffer, PdfUnsupportedLanguageError } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
+import type { LlmProvider } from "../providers/llm.js";
 import type { SpeakerRefinementManager } from "../stt/refinement.js";
+import type { TranslationJobManager } from "../translation/pipeline.js";
 
 function formatZodError(err: ZodError): string {
   return err.issues
@@ -54,10 +60,18 @@ export function registerMeetingRoutes(
     publicBaseUrl: string;
     notesManager: NotesJobManager;
     refinementManager?: SpeakerRefinementManager;
+    translationManager?: TranslationJobManager;
+    getLlmProvider?: (meeting: { isDemo: boolean }) => LlmProvider;
+    translateNow?: () => number;
+    translateRateLimitMax?: number;
     isStreamActive?: (meetingId: string) => boolean;
     disabledSpokenLanguages?: Partial<Record<SpokenLanguage, string>>;
   },
 ): void {
+  const translateLimiter = new AskRateLimiter({
+    maxRequests: options.translateRateLimitMax,
+    now: options.translateNow,
+  });
   app.get("/api/languages", async (): Promise<LanguagesResponse> => {
     const spokenLanguages = SPOKEN_LANGUAGES.map((code) => {
       const meta = SPOKEN_LANGUAGE_META[code];
@@ -221,6 +235,97 @@ export function registerMeetingRoutes(
     return reply.code(202).send({ id: meetingId, status: "finalizing" });
   });
 
+  app.post("/api/meetings/:id/translate", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const rate = translateLimiter.consume();
+    if (!rate.allowed) {
+      reply.header("Retry-After", String(rate.retryAfterSeconds));
+      return sendApiError(
+        reply,
+        429,
+        "rate_limited",
+        `Too many translation requests. Retry in ${rate.retryAfterSeconds} seconds.`,
+      );
+    }
+
+    const meetingId = params.data.id;
+    const meeting = repo.getMeeting(meetingId);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+
+    if (meeting.isDemo) {
+      return sendApiError(
+        reply,
+        400,
+        "validation_error",
+        "Transcript translation is not available for demo meetings",
+      );
+    }
+
+    if (meeting.language === "en") {
+      return sendApiError(
+        reply,
+        400,
+        "validation_error",
+        "Meeting transcript is already in English",
+      );
+    }
+
+    if (meeting.segments.length === 0) {
+      return sendApiError(
+        reply,
+        400,
+        "validation_error",
+        "Cannot translate a meeting with no transcript segments",
+      );
+    }
+
+    if (
+      meeting.status === "recording" ||
+      meeting.status === "finalizing" ||
+      meeting.speakerRefinement === "pending" ||
+      options.notesManager.isRunning(meetingId) ||
+      options.refinementManager?.isRunning(meetingId) ||
+      meeting.translationStatus === "pending" ||
+      options.translationManager?.isRunning(meetingId)
+    ) {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        `Cannot translate transcript while meeting is "${meeting.status}" or already processing`,
+      );
+    }
+
+    if (!options.translationManager || options.translationManager.isClosing()) {
+      return sendApiError(reply, 409, "server_closing", "Server is shutting down");
+    }
+
+    const llm = options.getLlmProvider?.(meeting);
+    if (llm?.name === "mock") {
+      return sendApiError(
+        reply,
+        400,
+        "mock_provider_unsupported",
+        "Transcript translation requires a live cloud LLM provider.",
+      );
+    }
+
+    repo.setTranslationStatus(meetingId, "pending");
+    const queued = options.translationManager.enqueue(meetingId);
+    if (!queued) {
+      repo.setTranslationStatus(meetingId, meeting.translationStatus ?? "failed");
+      return sendApiError(reply, 409, "conflict", "Transcript translation is already running");
+    }
+
+    return reply.code(202).send({ id: meetingId, translationStatus: "pending" });
+  });
+
   app.post("/api/meetings/:id/share", async (request, reply) => {
     const params = MeetingIdParamsSchema.safeParse(request.params);
     if (!params.success) {
@@ -273,6 +378,11 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
     }
 
+    const query = ExportTranscriptQuerySchema.safeParse(request.query);
+    if (!query.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(query.error));
+    }
+
     const meeting = repo.getMeeting(params.data.id);
     if (!meeting) {
       return sendApiError(reply, 404, "not_found", "Meeting not found");
@@ -296,8 +406,20 @@ export function registerMeetingRoutes(
       );
     }
 
+    const hasFullTranslation = hasCompleteEnglishTranslation(meeting);
+    if (query.data.transcript === "en" && !hasFullTranslation) {
+      return sendApiError(
+        reply,
+        400,
+        "translation_unavailable",
+        "English transcript translation is not available for this meeting.",
+      );
+    }
+    const transcriptMode: TranscriptExportMode =
+      query.data.transcript ?? (hasFullTranslation ? "en" : "original");
+
     const { contentDisposition } = sanitizeExportFilename(meeting.title, "md");
-    const markdown = buildMeetingMarkdown(meeting);
+    const markdown = buildMeetingMarkdown(meeting, { transcriptMode });
 
     reply.header("Content-Type", "text/markdown; charset=utf-8");
     reply.header("Content-Disposition", contentDisposition);
@@ -312,6 +434,11 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
     }
 
+    const query = ExportTranscriptQuerySchema.safeParse(request.query);
+    if (!query.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(query.error));
+    }
+
     const meeting = repo.getMeeting(params.data.id);
     if (!meeting) {
       return sendApiError(reply, 404, "not_found", "Meeting not found");
@@ -335,6 +462,18 @@ export function registerMeetingRoutes(
       );
     }
 
+    const hasFullTranslation = hasCompleteEnglishTranslation(meeting);
+    if (query.data.transcript === "en" && !hasFullTranslation) {
+      return sendApiError(
+        reply,
+        400,
+        "translation_unavailable",
+        "English transcript translation is not available for this meeting.",
+      );
+    }
+    const transcriptMode: TranscriptExportMode =
+      query.data.transcript ?? (hasFullTranslation ? "en" : "original");
+
     if (!isPdfNotesLanguageSupported(meeting.notesLanguage)) {
       const label = formatNotesLanguageLabel(meeting.notesLanguage);
       return sendApiError(
@@ -346,7 +485,10 @@ export function registerMeetingRoutes(
     }
 
     try {
-      const pdfBuffer = await generateMeetingPdfBuffer(meeting, { logger: app.log });
+      const pdfBuffer = await generateMeetingPdfBuffer(meeting, {
+        logger: app.log,
+        transcriptMode,
+      });
       const { contentDisposition } = sanitizeExportFilename(meeting.title, "pdf");
 
       reply.header("Content-Type", "application/pdf");
@@ -382,6 +524,7 @@ export function registerMeetingRoutes(
 
     options.refinementManager?.cancel(meetingId);
     options.notesManager.cancel(meetingId);
+    options.translationManager?.cancel(meetingId);
 
     const deleted = await repo.hardDeleteMeeting(meetingId);
     if (!deleted) {

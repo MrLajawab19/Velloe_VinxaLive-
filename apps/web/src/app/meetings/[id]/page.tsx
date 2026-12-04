@@ -6,6 +6,7 @@ import {
   formatMeetingSourceDisplay,
   formatNotesLanguageLabel,
   formatSpokenLanguageLabel,
+  hasCompleteEnglishTranslation,
   isPdfNotesLanguageSupported,
   type MeetingDetail,
   MeetingDetailSchema,
@@ -18,6 +19,8 @@ import {
   sanitizeExportFilename,
   sanitizeSingleLineInput,
   ShareMeetingResponseSchema,
+  type TranscriptExportMode,
+  TranslateMeetingResponseSchema,
 } from "@vinxa/shared";
 import Link from "next/link";
 import { notFound, useParams, useRouter } from "next/navigation";
@@ -67,6 +70,10 @@ export default function MeetingDetailPage() {
   const [regenerating, setRegenerating] = useState(false);
   const [selectedRegenerateLanguage, setSelectedRegenerateLanguage] =
     useState<NotesLanguage | null>(null);
+  const [transcriptViewChoice, setTranscriptViewChoice] = useState<TranscriptExportMode | null>(
+    null,
+  );
+  const [translatingAction, setTranslatingAction] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [toastError, setToastError] = useState<string | null>(null);
 
@@ -190,6 +197,9 @@ export default function MeetingDetailPage() {
   }, []);
 
   const currentStatus = state.status === "ready" ? state.meeting.status : null;
+  const currentTranslationStatus =
+    state.status === "ready" ? state.meeting.translationStatus : null;
+  const shouldPoll = currentStatus === "finalizing" || currentTranslationStatus === "pending";
 
   useEffect(() => {
     if (state.status !== "ready") {
@@ -243,9 +253,9 @@ export default function MeetingDetailPage() {
     };
   }, [state.status]);
 
-  // Visibility-aware non-overlapping 2-second poll while status is "finalizing".
+  // Visibility-aware non-overlapping 2-second poll while finalizing or translating.
   useEffect(() => {
-    if (!id || currentStatus !== "finalizing" || pollingTimedOut) {
+    if (!id || !shouldPoll || pollingTimedOut) {
       return;
     }
 
@@ -281,7 +291,10 @@ export default function MeetingDetailPage() {
         const controller = new AbortController();
         activeAbortRef.current = controller;
         const updated = await fetchMeeting(controller.signal);
-        if (!unmounted && updated?.status === "finalizing") {
+        if (
+          !unmounted &&
+          (updated?.status === "finalizing" || updated?.translationStatus === "pending")
+        ) {
           scheduleOrRun(false);
         }
       };
@@ -312,7 +325,7 @@ export default function MeetingDetailPage() {
       document.removeEventListener("visibilitychange", handleVisibility);
       activeAbortRef.current?.abort();
     };
-  }, [currentStatus, fetchMeeting, id, pollingTimedOut]);
+  }, [fetchMeeting, id, pollingTimedOut, shouldPoll]);
 
   const handleManualRefresh = async () => {
     pollStartedAtRef.current = Date.now();
@@ -324,6 +337,47 @@ export default function MeetingDetailPage() {
 
   const effectiveRegenerateLanguage: NotesLanguage =
     selectedRegenerateLanguage ?? (state.status === "ready" ? state.meeting.notesLanguage : "en");
+
+  const hasFullTranslation =
+    state.status === "ready" && hasCompleteEnglishTranslation(state.meeting);
+  const activeTranscriptView: TranscriptExportMode = hasFullTranslation
+    ? (transcriptViewChoice ?? "en")
+    : "original";
+
+  const handleTriggerTranslation = async () => {
+    if (!id || translatingAction) {
+      return;
+    }
+    setTranslatingAction(true);
+    setToastError(null);
+    try {
+      const res = await fetch(
+        `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/translate`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        const body = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setToastError(
+          body.success
+            ? body.data.message
+            : `Transcript translation request failed (status ${res.status}).`,
+        );
+        return;
+      }
+      const parsed = TranslateMeetingResponseSchema.safeParse(await res.json());
+      if (!parsed.success) {
+        setToastError("Unexpected translation response from server.");
+        return;
+      }
+      pollStartedAtRef.current = Date.now();
+      setPollingTimedOut(false);
+      await fetchMeeting();
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : "Failed to start transcript translation.");
+    } finally {
+      setTranslatingAction(false);
+    }
+  };
 
   const handleRegenerate = async (targetLanguage = effectiveRegenerateLanguage) => {
     if (!id || regenerating) {
@@ -370,7 +424,7 @@ export default function MeetingDetailPage() {
     setToastError(null);
     try {
       const res = await fetch(
-        `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/export.${ext}`,
+        `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/export.${ext}?transcript=${encodeURIComponent(activeTranscriptView)}`,
         { cache: "no-store" },
       );
       if (!res.ok) {
@@ -1237,19 +1291,108 @@ export default function MeetingDetailPage() {
 
           <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-lg font-semibold text-slate-900">Transcript</h2>
-              {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
-                state.meeting.speakerRefinement === "done" && (
-                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-                    Speaker labels refined after recording
-                  </span>
-                )}
-              {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
-                (state.meeting.speakerRefinement === "skipped" ||
-                  state.meeting.speakerRefinement === "failed") && (
-                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-                    Live speaker labels (refinement unavailable)
-                  </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-semibold text-slate-900">Transcript</h2>
+                {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
+                  state.meeting.speakerRefinement === "done" && (
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                      Speaker labels refined after recording
+                    </span>
+                  )}
+                {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
+                  (state.meeting.speakerRefinement === "skipped" ||
+                    state.meeting.speakerRefinement === "failed") && (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                      Live speaker labels (refinement unavailable)
+                    </span>
+                  )}
+                {state.meeting.language !== "en" &&
+                  !state.meeting.isDemo &&
+                  state.meeting.status !== "recording" &&
+                  state.meeting.status !== "finalizing" &&
+                  state.meeting.segments.length > 0 && (
+                    <>
+                      {state.meeting.translationStatus === "pending" && (
+                        <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                          Translating...
+                        </span>
+                      )}
+                      {hasFullTranslation && (
+                        <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                          {activeTranscriptView === "en"
+                            ? "Translated to English"
+                            : "Showing original (as spoken)"}
+                        </span>
+                      )}
+                      {(state.meeting.translationStatus === "failed" ||
+                        state.meeting.translationStatus === "skipped") && (
+                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                          Translation unavailable
+                        </span>
+                      )}
+                    </>
+                  )}
+              </div>
+
+              {state.meeting.language !== "en" &&
+                !state.meeting.isDemo &&
+                state.meeting.status !== "recording" &&
+                state.meeting.status !== "finalizing" &&
+                state.meeting.segments.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasFullTranslation && (
+                      <div
+                        role="group"
+                        aria-label="Transcript language view"
+                        className="inline-flex rounded-lg border border-slate-300 bg-slate-50 p-0.5 text-xs"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={activeTranscriptView === "en"}
+                          onClick={() => setTranscriptViewChoice("en")}
+                          className={`rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 ${
+                            activeTranscriptView === "en"
+                              ? "bg-white text-slate-900 shadow-xs"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          English
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={activeTranscriptView === "original"}
+                          onClick={() => setTranscriptViewChoice("original")}
+                          className={`rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 ${
+                            activeTranscriptView === "original"
+                              ? "bg-white text-slate-900 shadow-xs"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          As spoken
+                        </button>
+                      </div>
+                    )}
+                    {state.meeting.translationStatus === "failed" && (
+                      <button
+                        type="button"
+                        disabled={translatingAction}
+                        onClick={() => void handleTriggerTranslation()}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                      >
+                        {translatingAction ? "Starting..." : "Retry translation"}
+                      </button>
+                    )}
+                    {state.meeting.translationStatus === null && (
+                      <button
+                        type="button"
+                        disabled={translatingAction}
+                        onClick={() => void handleTriggerTranslation()}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                      >
+                        {translatingAction ? "Starting..." : "Translate to English"}
+                      </button>
+                    )}
+                  </div>
                 )}
             </div>
             {state.meeting.segments.length === 0 ? (
@@ -1257,11 +1400,13 @@ export default function MeetingDetailPage() {
             ) : (
               <div className="mt-4 space-y-3">
                 {state.meeting.segments.map((seg) => {
+                  const segText =
+                    activeTranscriptView === "en" ? (seg.textEn ?? seg.text) : seg.text;
                   const lineParts = formatTranscriptLineParts({
                     startMs: seg.startMs,
                     speaker: seg.speaker,
                     speakerNames: state.meeting.speakerNames,
-                    text: seg.text,
+                    text: segText,
                   });
                   const isHighlighted = highlightedSegmentIdx === seg.idx;
                   return (

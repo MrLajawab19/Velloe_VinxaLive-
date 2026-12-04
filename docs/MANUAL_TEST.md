@@ -157,3 +157,23 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
 37. **[Needs human check] Regenerate notes in another language & PDF font coverage check:**
     - On `/meetings/[id]`, select **Hindi** (`hi`) and click **Regenerate notes in Hindi** -> verify notes regenerate in Devanagari Hindi, Markdown export includes `Notes language: Hindi`, and PDF renders Latin + Devanagari cleanly.
     - Also test regenerating in **Japanese** (`ja`) -> verify **Export PDF** is disabled with the unsupported-script explanation while **Export Markdown** and the web page display Japanese cleanly, and that a simulated regeneration failure preserves previous notes and previous `notes_language`.
+
+## Phase 10 (Stage 4): English Transcript Translation
+
+38. **[Needs human check] Post-notes English translation & `English | As spoken` toggle (`/meetings/[id]`):**
+    - With real `LLM_PROVIDER=gemini` and spoken language `Hindi` or `Hindi + English (mixed)`, verify notes finish first while the Transcript header displays `Translating...` and original text, then flips automatically to `Translated to English` with the **English | As spoken** toggle (defaulting to `English`).
+    - Toggle between `English` and `As spoken` during polling or speaker renames and confirm speaker names, `[mm:ss]` timestamps, and `#seg-N` deep-link highlights remain consistent in both views.
+39. **[Needs human check] Historical translation, retry, bilingual search/Ask, export & shared toggle:**
+    - Open a historical non-English meeting without translation and click **Translate to English** (or **Retry translation** after an unavailable failure); verify English-only meetings do not show translation controls.
+    - Search SQLite FTS for both Hindi keywords and English translated keywords without duplicate rows; ask an English Ask question about a Hindi meeting and verify sources include `[English translation: ...]` while preserving original `idx`, timestamp, and speaker name.
+    - Toggle `English` / `As spoken` on `/meetings/[id]` and verify **Export Markdown** / **Export PDF** reflect the active transcript view alongside `Notes language:` and `Transcript:` metadata; verify `/shared/<token>` offers the read-only toggle without exposing private chat.
+
+## Phase 10 (Stage 4): English Transcript Translation
+
+38. **[Needs human check] Post-notes English translation & `English | As spoken` toggle (`/meetings/[id]`):**
+    - With real `LLM_PROVIDER=gemini` and spoken language `Hindi` or `Hindi + English (mixed)`, verify notes finish first while the Transcript header displays `Translating...` and original text, then flips automatically to `Translated to English` with the **English | As spoken** toggle (defaulting to `English`).
+    - Toggle between `English` and `As spoken` during polling or speaker renames and confirm speaker names, `[mm:ss]` timestamps, and `#seg-N` deep-link highlights remain consistent in both views.
+39. **[Needs human check] Historical translation, retry, bilingual search/Ask, export & shared toggle:**
+    - Open a historical non-English meeting without translation and click **Translate to English** (or **Retry translation** after an unavailable failure); verify English-only meetings do not show translation controls.
+    - Search SQLite FTS for both Hindi keywords and English translated keywords without duplicate rows; ask an English Ask question about a Hindi meeting and verify sources include `[English translation: ...]` while preserving original `idx`, timestamp, and speaker name.
+    - Toggle `English` / `As spoken` on `/meetings/[id]` and verify **Export Markdown** / **Export PDF** reflect the active transcript view alongside `Notes language:` and `Transcript:` metadata; verify `/shared/<token>` offers the read-only toggle without exposing private chat.

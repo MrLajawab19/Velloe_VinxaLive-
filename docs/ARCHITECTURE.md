@@ -88,18 +88,18 @@ flowchart TD
 ## 2. Components
 
 - **`apps/web` (Next.js 16 App Router, React 19, Tailwind CSS v4):** Static offline landing page (`/`), organized app dashboard with library, FTS5 search, Ask chat history, and help guide (`/dashboard`), capture + Demo Mode setup (`/record`), meeting detail with title edit, speaker rename, per-meeting Ask history, regeneration, export, sharing, and delete (`/meetings/[id]`), dynamic read-only SSR share viewer (`/shared/[token]`), error/404 boundaries, inline `Logo` + `icon.svg`, and browser `AudioWorklet` resampler (`public/audio-processor.js`).
-- **`apps/server` (Fastify + `@fastify/websocket` + `better-sqlite3` + `pdfkit`):** REST endpoints (including `POST /api/ask` and `GET/DELETE /api/chat` saved Q&A history), WebSocket streaming gateway, `ResilientSttSession`, per-meeting provider resolution (`resolveProviders`), `SpeakerRefinementManager` + `GlobalRefinementBufferTracker` (post-recording RAM-only batch diarization), `NotesJobManager`, SQLite repository + FTS5 indexer, Unicode PDF generator (bundled OFL static Noto Sans & Noto Sans Devanagari fonts), and deterministic seeder.
+- **`apps/server` (Fastify + `@fastify/websocket` + `better-sqlite3` + `pdfkit`):** REST endpoints (including `POST /api/ask`, `GET/DELETE /api/chat`, `GET /api/languages`, and `POST /api/meetings/:id/translate`), WebSocket streaming gateway, `ResilientSttSession`, per-meeting provider resolution (`resolveProviders`), `SpeakerRefinementManager` + `GlobalRefinementBufferTracker` (post-recording RAM-only batch diarization), `NotesJobManager`, `TranslationJobManager` (bounded ~6,000-char post-notes English translation), SQLite repository + bilingual FTS5 indexer, Unicode PDF generator (bundled OFL static Noto Sans & Noto Sans Devanagari fonts), and deterministic seeder.
 - **`packages/shared` (`@vinxa/shared`):** Zod validation schemas for REST payloads, WebSocket messages, `NotesOutput`, `HealthResponse`, latency percentile utilities, single-line sanitization, and neutralized Markdown builder.
 - **`scripts/`:** CLI test tools (`simulate-stream.ts` with `--demo`, `check-providers.ts` with `--debug` / `--refinement` / `--languages`, `measure-latency.ts`, `seed.ts`, `generate-sample-wav.ts`).
 
 ---
 
-## 3. Data Model (SQLite, Migrations `v1`–`v6`)
+## 3. Data Model (SQLite, Migrations `v1`–`v7`)
 
 Connections run with `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, and `PRAGMA journal_mode = WAL`.
 
-- `meetings`: `id` (PK), `title`, `status` (`recording` | `finalizing` | `done` | `notes_failed`), `source` (`mic` | `tab` | `both`), `is_demo` (`0` or `1`, added in `v3`), `language` (`en` | `hi` | `multi` spoken-language mode), `notes_language` (added in `v6`, default `en` — 13 fixed summary/notes language codes), `consent_at`, `started_at`, `ended_at`, `duration_ms`, `summary`, `last_notes_error` (added in `v2`), `speaker_refinement` (`pending` | `done` | `skipped` | `failed` | `NULL`, added in `v5`), `share_token` (unique nullable), `audio_path` (always `NULL` in live flows; no upload endpoint implemented), `created_at`.
-- `segments`: `id` (PK), `meeting_id` (FK cascade), `idx`, `speaker` (`Speaker N`), `start_ms`, `end_ms`, `text`.
+- `meetings`: `id` (PK), `title`, `status` (`recording` | `finalizing` | `done` | `notes_failed`), `source` (`mic` | `tab` | `both`), `is_demo` (`0` or `1`, added in `v3`), `language` (`en` | `hi` | `multi` spoken-language mode), `notes_language` (added in `v6`, default `en` — 13 fixed summary/notes language codes), `consent_at`, `started_at`, `ended_at`, `duration_ms`, `summary`, `last_notes_error` (added in `v2`), `speaker_refinement` (`pending` | `done` | `skipped` | `failed` | `NULL`, added in `v5`), `translation_status` (`pending` | `done` | `skipped` | `failed` | `NULL`, added in `v7`), `share_token` (unique nullable), `audio_path` (always `NULL` in live flows; no upload endpoint implemented), `created_at`.
+- `segments`: `id` (PK), `meeting_id` (FK cascade), `idx`, `speaker` (`Speaker N`), `start_ms`, `end_ms`, `text`, `text_en` (nullable English translation added in `v7`).
 - `decisions`: `id` (PK), `meeting_id` (FK cascade), `text`.
 - `action_items`: `id` (PK), `meeting_id` (FK cascade), `text`, `owner`, `due`.
 - `speaker_names`: `(meeting_id, speaker)` composite PK, `display_name` (validated `/^Speaker \d+$/` key, trimmed 1–50 chars, duplicate-checked).
@@ -135,7 +135,7 @@ Decoupling transcript persistence from LLM calls makes **Stop recording** immedi
 2. **Database `meeting.status`:**
    - `"recording"`: Active meeting stream.
    - `"finalizing"`: Segments saved. When `speakerRefinement === "pending"`, `SpeakerRefinementManager` wraps buffered RAM audio (~1.9 MB/min PCM16LE) as an in-memory WAV, runs batch diarization via `DeepgramRefinementClient` (`diarize_model=v2`, falling back to `diarize=true` on HTTP 400), relabels segment speakers atomically if duration/coverage checks pass and no custom `speaker_names` exist, frees audio memory, and then enqueues `NotesJobManager` (mock, `isDemo`, `SPEAKER_REFINEMENT=off`, custom `speaker_names`, or cap-exceeded sessions mark `speakerRefinement: "skipped"` and enqueue `NotesJobManager` immediately). `/meetings/[id]` polls every 2 s (`Improving speaker labels...` then `Generating notes...`).
-   - `"done"`: Validated notes saved and FTS-indexed atomically (or 0-segment recording).
+   - `"done"`: Validated notes saved and FTS-indexed atomically (or 0-segment recording). For non-English live cloud recordings (`language !== "en"`, `!isDemo`, non-mock LLM) whose `translationStatus` is still `null`, `TranslationJobManager` runs asynchronously afterward (~6,000-char batches, exact-`idx` validation, atomic SQLite commit of `segments.text_en` + `translation_status = "done"` + bilingual FTS re-index) without delaying notes access. Notes regeneration does not re-trigger completed, pending, or failed translations.
    - `"notes_failed"`: Two invalid/failed LLM attempts on a meeting with no previous notes (transcript stays intact and searchable; **Retry notes** remains available). On `POST /api/meetings/:id/regenerate` for a `"done"` meeting, failure preserves previous notes in `"done"` and stores only the error class name in `lastNotesError`.
 
 ---
@@ -154,7 +154,7 @@ Decoupling transcript persistence from LLM calls makes **Stop recording** immedi
 
 - **Reconnect Audio Buffer (`ResilientSttSession`):** Buffers up to 30 seconds (`960,000` bytes) of incoming audio across transient STT drops with 5 exponential backoff attempts (`500`, `1000`, `2000`, `4000`, `8000` ms), shifts reconnected timestamps cleanly with monotonic `lastEmittedEndMs` clamping, and preserves saved segments if all 5 attempts fail.
 - **Idempotent Finalization & Recording Cap:** Single `finalizePromise` prevents duplicate closing work on simultaneous `stop` + socket `close`; `MAX_RECORDING_MINUTES` (default 120) caps upstream provider credit exposure.
-- **Startup Stale Recovery (`recoverStaleMeetings`):** On server boot, any stale row with `speaker_refinement = "pending"` resets to `"failed"` (since in-memory audio did not survive restart); stale `recording` rows with segments transition to `finalizing` and queue for notes generation (0-segment rows become `done`); stale `finalizing` rows with no summary transition to `notes_failed`.
+- **Startup Stale Recovery (`recoverStaleMeetings`):** On server boot, any stale row with `speaker_refinement = "pending"` or `translation_status = "pending"` resets to `"failed"` (allowing safe manual retry); stale `recording` rows with segments transition to `finalizing` and queue for notes generation (0-segment rows become `done`); stale `finalizing` rows with no summary transition to `notes_failed`.
 - **Health Gate & Mock / Demo Fallback:** `/record` polls `/api/health` (3 s timeout, 5 s retries) before allowing capture start; `.env` switches back to `mock` providers in seconds; Demo Mode runs end-to-end without mic/tab permissions.
 
 ---
