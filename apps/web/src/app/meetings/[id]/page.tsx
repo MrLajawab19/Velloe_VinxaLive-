@@ -31,12 +31,19 @@ type DetailState =
 const POLL_INTERVAL_MS = 2000;
 const POLL_HARD_STOP_MS = 3 * 60 * 1000;
 
-function statusBadgeMeta(status: MeetingDetail["status"]): { label: string; className: string } {
+function statusBadgeMeta(
+  status: MeetingDetail["status"],
+  speakerRefinement?: MeetingDetail["speakerRefinement"],
+): { label: string; className: string } {
   switch (status) {
     case "recording":
       return { label: "Recording", className: "bg-red-100 text-red-800" };
     case "finalizing":
-      return { label: "Generating notes", className: "bg-amber-100 text-amber-800" };
+      return {
+        label:
+          speakerRefinement === "pending" ? "Improving speaker labels..." : "Generating notes...",
+        className: "bg-amber-100 text-amber-800",
+      };
     case "done":
       return { label: "Ready", className: "bg-emerald-100 text-emerald-800" };
     case "notes_failed":
@@ -629,7 +636,10 @@ export default function MeetingDetailPage() {
     }
   }
 
-  const badge = state.status === "ready" ? statusBadgeMeta(state.meeting.status) : null;
+  const badge =
+    state.status === "ready"
+      ? statusBadgeMeta(state.meeting.status, state.meeting.speakerRefinement)
+      : null;
   const activeShareUrl =
     state.status === "ready"
       ? (explicitShareUrl ??
@@ -898,9 +908,15 @@ export default function MeetingDetailPage() {
                     className="h-5 w-5 animate-spin rounded-full border-2 border-amber-700 border-t-transparent motion-reduce:animate-none"
                   />
                   <div>
-                    <p className="text-sm font-semibold">Generating notes...</p>
+                    <p className="text-sm font-semibold">
+                      {state.meeting.speakerRefinement === "pending"
+                        ? "Improving speaker labels..."
+                        : "Generating notes..."}
+                    </p>
                     <p className="text-xs text-amber-800">
-                      Summarizing the transcript and extracting decisions and action items.
+                      {state.meeting.speakerRefinement === "pending"
+                        ? "Refining speaker separation across the saved recording before generating notes."
+                        : "Summarizing the transcript and extracting decisions and action items."}
                     </p>
                   </div>
                 </div>
@@ -1171,7 +1187,22 @@ export default function MeetingDetailPage() {
             )}
 
           <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-            <h2 className="text-lg font-semibold text-slate-900">Transcript</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-semibold text-slate-900">Transcript</h2>
+              {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
+                state.meeting.speakerRefinement === "done" && (
+                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                    Speaker labels refined after recording
+                  </span>
+                )}
+              {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
+                (state.meeting.speakerRefinement === "skipped" ||
+                  state.meeting.speakerRefinement === "failed") && (
+                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                    Live speaker labels (refinement unavailable)
+                  </span>
+                )}
+            </div>
             {state.meeting.segments.length === 0 ? (
               <p className="mt-3 text-sm text-slate-500">No transcript segments saved.</p>
             ) : (

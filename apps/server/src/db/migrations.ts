@@ -128,6 +128,15 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 5,
+    name: "add_speaker_refinement",
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE meetings ADD COLUMN speaker_refinement TEXT NULL;
+      `);
+    },
+  },
 ];
 
 /**

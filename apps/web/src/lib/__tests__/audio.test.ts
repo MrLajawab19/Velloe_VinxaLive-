@@ -210,6 +210,15 @@ describe("consent guard & capture copy", () => {
     expect(bothCopy).toContain("other participants' voices");
   });
 
+  it("includes plain-language post-recording speaker refinement consent copy for every capture source", () => {
+    for (const source of ["mic", "tab", "both"] as const) {
+      const copy = getConsentCopy(source);
+      expect(copy).toContain("sent to the speech provider a second time after Stop");
+      expect(copy).toContain("only in server memory");
+      expect(copy).toContain("never stored");
+    }
+  });
+
   it("formats active source labels and p95 latency badge tones", () => {
     expect(formatActiveSourceLabel("mic")).toBe("Microphone");
     expect(formatActiveSourceLabel("tab")).toBe("Tab");

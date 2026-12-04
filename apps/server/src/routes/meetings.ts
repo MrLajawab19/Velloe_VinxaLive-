@@ -13,6 +13,7 @@ import type { ZodError } from "zod";
 import { type MeetingRepository, MeetingValidationError } from "../db/repository.js";
 import { generateMeetingPdfBuffer } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
+import type { SpeakerRefinementManager } from "../stt/refinement.js";
 
 function formatZodError(err: ZodError): string {
   return err.issues
@@ -42,6 +43,7 @@ export function registerMeetingRoutes(
   options: {
     publicBaseUrl: string;
     notesManager: NotesJobManager;
+    refinementManager?: SpeakerRefinementManager;
     isStreamActive?: (meetingId: string) => boolean;
   },
 ): void {
@@ -306,6 +308,7 @@ export function registerMeetingRoutes(
       );
     }
 
+    options.refinementManager?.cancel(meetingId);
     options.notesManager.cancel(meetingId);
 
     const deleted = await repo.hardDeleteMeeting(meetingId);

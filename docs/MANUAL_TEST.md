@@ -136,3 +136,14 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
     - Stop recording, rename `Speaker 1`, share the meeting, export Markdown and PDF, and run an Ask query: verify every finalized transcript line across `/meetings/[id]`, `/shared/<token>`, `.md`, `.pdf`, and Ask cited sources shows `[mm:ss] <Display Name>:`.
 31. **[Needs human check] Scripted three-person turn-taking test (real Deepgram):**
     - Have three speakers take clear, full-sentence turns one at a time in front of the microphone (avoiding overlapping speech or one-word acknowledgments): verify `Speaker 1`, `Speaker 2`, and `Speaker 3` labels and inspect server finalize log counts (`distinctProviderSpeakerCount`, `segmentsPerSpeaker`).
+
+## Phase 10 (Stage 2): Post-Recording Speaker Refinement
+
+32. **[Needs human check] Pre-recorded refinement smoke test (`npm run check:providers -- --refinement`):**
+    - With `STT_PROVIDER=deepgram` and a valid `STT_API_KEY` in `.env`, run `npm run check:providers -- --refinement` and verify HTTP `200` (`diarize_model=v2` or automatic `diarize=true` fallback).
+33. **[Needs human check] Post-recording speaker refinement UI & 3-speaker recovery:**
+    - Record a 3-speaker real-Deepgram conversation (~15–30 s with brief turn switches), click **Stop recording**, and confirm the browser lands immediately on `/meetings/[id]` displaying `"Improving speaker labels..."` before transitioning to `"Generating notes..."` and then `"Ready"` with `"Speaker labels refined after recording"` beside **Transcript**.
+    - Verify mock recordings (`STT_PROVIDER=mock`), Demo Mode meetings, or `SPEAKER_REFINEMENT=off` go straight to `"Generating notes..."` and finish with `"Live speaker labels (refinement unavailable)"`, and that `/shared/<token>` and `.md`/`.pdf` exports show no refinement status notices.
+34. **[Needs human check] Hard delete during refinement & consent copy:**
+    - Confirm consent prompts for `mic`, `tab`, and `both` on `/record` explain that audio is sent a second time after Stop with live cloud providers and kept in server memory only.
+    - Delete a meeting while `"Improving speaker labels..."` is active and confirm deletion succeeds with HTTP `200`, the meeting disappears cleanly, and no lingering notes or stale records return.

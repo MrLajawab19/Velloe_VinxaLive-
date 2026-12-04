@@ -10,11 +10,17 @@ import type { FastifyInstance } from "fastify";
 import type { MeetingRepository } from "../db/repository.js";
 import type { ServerEnv } from "../env.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
+import type { SpeakerRefinementClient } from "../providers/deepgram-refinement.js";
 import { isTerminalSttError, scrubSttSecrets } from "../providers/deepgram-stt.js";
 import type { ResolveProvidersFn } from "../providers/factory.js";
 import { ResilientSttSession } from "../providers/resilient-stt.js";
 import type { SttSession } from "../providers/stt.js";
 import { sendApiError } from "../routes/meetings.js";
+import type {
+  GlobalRefinementBufferTracker,
+  SessionAudioBuffer,
+  SpeakerRefinementManager,
+} from "../stt/refinement.js";
 
 const MAX_AUDIO_FRAME_BYTES = 64 * 1024;
 const WS_READY_STATE_OPEN = 1;
@@ -70,6 +76,9 @@ export interface StreamRouteOptions {
   env: ServerEnv;
   resolveProviders: ResolveProvidersFn;
   notesManager: NotesJobManager;
+  refinementManager?: SpeakerRefinementManager;
+  bufferTracker?: GlobalRefinementBufferTracker;
+  getRefinementClient?: (meeting: { isDemo: boolean }) => SpeakerRefinementClient | null;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
   maxRecordingMs?: number;
@@ -157,7 +166,10 @@ export function registerMeetingStreamRoute(
       const normalizer = new SpeakerNormalizer();
       let started = false;
       let starting = false;
+      let startedWithNonMockStt = false;
       let session: SttSession | null = null;
+      let sessionAudioBuffer: SessionAudioBuffer | null = null;
+      let transferredToRefinement = false;
       let segmentIdx = existing.segments.length;
       let currentTurnId = crypto.randomUUID();
       let lastKnownSpeaker: string | undefined;
@@ -199,12 +211,30 @@ export function registerMeetingStreamRoute(
               ? Math.max(0, Date.parse(endedAt) - startedMs)
               : 0;
             const hasSegments = (latest?.segments.length ?? 0) > 0;
+            const hasCustomSpeakerNames = Object.keys(latest?.speakerNames ?? {}).length > 0;
+            const refinementClient = latest
+              ? (options.getRefinementClient?.(latest) ?? null)
+              : null;
+            const canRefine =
+              hasSegments &&
+              latest !== null &&
+              !latest.isDemo &&
+              options.env.SPEAKER_REFINEMENT !== "off" &&
+              startedWithNonMockStt &&
+              !hasCustomSpeakerNames &&
+              Boolean(refinementClient?.supportsRefinement) &&
+              Boolean(options.refinementManager) &&
+              sessionAudioBuffer !== null &&
+              !sessionAudioBuffer.exceeded &&
+              sessionAudioBuffer.totalBytes > 0;
 
             if (!hasSegments) {
+              sessionAudioBuffer?.release();
               repo.finalizeMeeting(meetingId, {
                 endedAt,
                 durationMs,
                 status: "done",
+                speakerRefinement: "skipped",
               });
               app.log.info(
                 {
@@ -217,11 +247,59 @@ export function registerMeetingStreamRoute(
                 },
                 "Meeting stream finalized without speech",
               );
+            } else if (canRefine) {
+              const ownedAudio = sessionAudioBuffer!.takeOwnership();
+              if (ownedAudio) {
+                repo.finalizeMeeting(meetingId, {
+                  endedAt,
+                  durationMs,
+                  status: "finalizing",
+                  speakerRefinement: "pending",
+                });
+                repo.indexMeeting(meetingId);
+                transferredToRefinement = true;
+                options.refinementManager!.enqueue(meetingId, ownedAudio);
+                app.log.info(
+                  {
+                    meetingId,
+                    state: "finalizing",
+                    speakerRefinement: "pending",
+                    durationMs,
+                    segments: latest?.segments.length,
+                    distinctProviderSpeakerCount: distinctProviderSpeakers.size,
+                    segmentsPerSpeaker: Object.fromEntries(segmentsPerSpeaker),
+                  },
+                  "Transcript saved; speaker refinement queued",
+                );
+              } else {
+                repo.finalizeMeeting(meetingId, {
+                  endedAt,
+                  durationMs,
+                  status: "finalizing",
+                  speakerRefinement: "skipped",
+                });
+                repo.indexMeeting(meetingId);
+                options.notesManager.enqueue(meetingId);
+                app.log.info(
+                  {
+                    meetingId,
+                    state: "finalizing",
+                    speakerRefinement: "skipped",
+                    durationMs,
+                    segments: latest?.segments.length,
+                    distinctProviderSpeakerCount: distinctProviderSpeakers.size,
+                    segmentsPerSpeaker: Object.fromEntries(segmentsPerSpeaker),
+                  },
+                  "Transcript saved; notes generation queued",
+                );
+              }
             } else {
+              sessionAudioBuffer?.release();
               repo.finalizeMeeting(meetingId, {
                 endedAt,
                 durationMs,
                 status: "finalizing",
+                speakerRefinement: "skipped",
               });
               repo.indexMeeting(meetingId);
               options.notesManager.enqueue(meetingId);
@@ -229,6 +307,7 @@ export function registerMeetingStreamRoute(
                 {
                   meetingId,
                   state: "finalizing",
+                  speakerRefinement: "skipped",
                   durationMs,
                   segments: latest?.segments.length,
                   distinctProviderSpeakerCount: distinctProviderSpeakers.size,
@@ -243,6 +322,9 @@ export function registerMeetingStreamRoute(
               socket.close(1000, "Recording stopped");
             }
           } finally {
+            if (!transferredToRefinement) {
+              sessionAudioBuffer?.release();
+            }
             activeStreams.delete(meetingId);
           }
         })();
@@ -383,6 +465,7 @@ export function registerMeetingStreamRoute(
           }
 
           app.log.debug({ meetingId, byteLength: chunk.byteLength }, "Forwarded audio chunk");
+          sessionAudioBuffer?.push(chunk);
           session.sendAudio(chunk);
           return;
         }
@@ -426,6 +509,18 @@ export function registerMeetingStreamRoute(
 
           try {
             const sttProvider = options.resolveProviders(existing).stt();
+            startedWithNonMockStt = sttProvider.name !== "mock";
+            const refinementClient = options.getRefinementClient?.(existing) ?? null;
+            if (
+              options.bufferTracker &&
+              options.refinementManager &&
+              !existing.isDemo &&
+              options.env.SPEAKER_REFINEMENT !== "off" &&
+              startedWithNonMockStt &&
+              refinementClient?.supportsRefinement
+            ) {
+              sessionAudioBuffer = options.bufferTracker.createSessionBuffer();
+            }
             const resilient = new ResilientSttSession(sttProvider, {
               language: msg.language,
               ...(options.sttBackoffMs ? { backoffMs: options.sttBackoffMs } : {}),
@@ -435,6 +530,7 @@ export function registerMeetingStreamRoute(
             await resilient.start();
 
             if (finalizePromise || socket.readyState !== WS_READY_STATE_OPEN) {
+              sessionAudioBuffer?.release();
               await resilient.close();
               return;
             }

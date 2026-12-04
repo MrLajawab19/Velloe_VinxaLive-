@@ -2,8 +2,13 @@ import { NotesOutputSchema } from "@vinxa/shared";
 import { z } from "zod";
 import { findOverriddenEnvVars, loadEnv, type ServerEnv } from "../apps/server/src/env.js";
 import { buildTranscriptPrompts } from "../apps/server/src/notes/prompts.js";
+import { DeepgramRefinementClient } from "../apps/server/src/providers/deepgram-refinement.js";
 import { scrubSttSecrets } from "../apps/server/src/providers/deepgram-stt.js";
 import { createSttProvider } from "../apps/server/src/providers/factory.js";
+import {
+  createWavBufferFromPcm16,
+  REFINEMENT_BYTES_PER_SECOND,
+} from "../apps/server/src/stt/refinement.js";
 import type { LlmProvider } from "../apps/server/src/providers/llm.js";
 import { AnthropicLlmProvider } from "../apps/server/src/providers/llm-anthropic.js";
 import {
@@ -166,7 +171,9 @@ function formatLlmFailureLine(providerName: string, err: unknown): string {
 }
 
 async function runCheck(): Promise<number> {
-  const debug = process.argv.slice(2).includes("--debug");
+  const args = process.argv.slice(2);
+  const debug = args.includes("--debug");
+  const refinement = args.includes("--refinement");
   const overriddenVars = findOverriddenEnvVars(ENV_CONFLICT_CHECK_KEYS);
 
   let env: ServerEnv;
@@ -235,7 +242,53 @@ async function runCheck(): Promise<number> {
     }
   }
 
-  // 2. LLM check
+  // 2. Pre-recorded speaker refinement check (--refinement)
+  if (refinement) {
+    if (env.STT_PROVIDER === "mock") {
+      console.log("Refinement (mock): mock (skipped)");
+    } else if (env.STT_PROVIDER !== "deepgram") {
+      console.log(`Refinement (${env.STT_PROVIDER}): not supported`);
+    } else {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30_000);
+      let lastHttpStatus: number | undefined;
+      try {
+        const client = new DeepgramRefinementClient({
+          apiKey: env.STT_API_KEY,
+          fetchFn: async (input, init) => {
+            const response = await fetch(input, init);
+            lastHttpStatus = response.status;
+            return response;
+          },
+        });
+        const silencePcm = Buffer.alloc(REFINEMENT_BYTES_PER_SECOND * 2);
+        const wavBuffer = createWavBufferFromPcm16([silencePcm]);
+        const result = await client.diarizeWav({
+          wavBuffer,
+          language: "en",
+          signal: controller.signal,
+        });
+        const modeDetail =
+          result.diarizeModeUsed === "v2"
+            ? "diarize_model=v2"
+            : "diarize=true fallback (diarize_model=v2 returned HTTP 400)";
+        console.log(
+          `Refinement (${env.STT_PROVIDER}): OK (HTTP ${result.httpStatus}, ${modeDetail})`,
+        );
+      } catch (err) {
+        const errorClass = err instanceof Error ? err.name || "Error" : "Error";
+        const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus ?? lastHttpStatus;
+        const statusText = typeof httpStatus === "number" ? `, HTTP ${httpStatus}` : "";
+        console.log(`Refinement (${env.STT_PROVIDER}): FAIL (${errorClass}${statusText})`);
+        hasFailure = true;
+      } finally {
+        clearTimeout(timer);
+        controller.abort();
+      }
+    }
+  }
+
+  // 3. LLM check
   if (env.LLM_PROVIDER === "mock") {
     console.log("LLM (mock): mock (skipped)");
   } else {

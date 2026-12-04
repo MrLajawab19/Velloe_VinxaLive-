@@ -22,6 +22,8 @@ import {
   type SharedMeetingView,
   SPEAKER_KEY_REGEX,
   type SpeakerNameMap,
+  type SpeakerRefinementStatus,
+  SpeakerRefinementStatusSchema,
 } from "@vinxa/shared";
 import type Database from "better-sqlite3";
 import { resolveRepoPath } from "./connection.js";
@@ -49,6 +51,7 @@ interface RawMeetingRow {
   duration_ms: number | null;
   summary: string | null;
   last_notes_error: string | null;
+  speaker_refinement: string | null;
   share_token: string | null;
   audio_path: string | null;
   created_at: string;
@@ -141,6 +144,9 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     durationMs: row.duration_ms,
     summary: row.summary,
     lastNotesError: row.last_notes_error ?? null,
+    speakerRefinement: row.speaker_refinement
+      ? SpeakerRefinementStatusSchema.parse(row.speaker_refinement)
+      : null,
     shareToken: row.share_token,
     audioPath: row.audio_path,
     createdAt: row.created_at,
@@ -270,7 +276,14 @@ export interface FinalizeMeetingInput {
   endedAt: string;
   durationMs: number;
   status?: MeetingStatus;
+  speakerRefinement?: SpeakerRefinementStatus;
 }
+
+export type ApplyRefinedSpeakersResult =
+  | { outcome: "done" }
+  | { outcome: "skipped_custom_names" }
+  | { outcome: "not_pending" }
+  | { outcome: "missing" };
 
 export interface StaleRecoveryResult {
   recoveredCount: number;
@@ -295,6 +308,11 @@ export interface MeetingRepository {
   insertSegment(input: InsertSegmentInput): MeetingSegment;
   setStatus(meetingId: string, status: MeetingStatus): boolean;
   finalizeMeeting(meetingId: string, input: FinalizeMeetingInput): boolean;
+  completeSpeakerRefinement(meetingId: string, status: "skipped" | "failed"): boolean;
+  applyRefinedSpeakers(
+    meetingId: string,
+    updates: ReadonlyArray<{ id: string; speaker: string }>,
+  ): ApplyRefinedSpeakersResult;
   recoverStaleMeetings(): StaleRecoveryResult;
   setNotes(meetingId: string, notes: SetNotesInput): MeetingDetail | null;
   recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null;
@@ -600,8 +618,20 @@ export function createMeetingRepository(
     UPDATE meetings SET ended_at = ?, duration_ms = ?, status = ? WHERE id = ?
   `);
 
+  const stmtFinalizeMeetingWithRefinement = db.prepare(`
+    UPDATE meetings SET ended_at = ?, duration_ms = ?, status = ?, speaker_refinement = ? WHERE id = ?
+  `);
+
+  const stmtSetSpeakerRefinement = db.prepare(`
+    UPDATE meetings SET speaker_refinement = ? WHERE id = ?
+  `);
+
+  const stmtUpdateSegmentSpeaker = db.prepare(`
+    UPDATE segments SET speaker = ? WHERE id = ? AND meeting_id = ?
+  `);
+
   const stmtFindStaleMeetings = db.prepare(`
-    SELECT id, status, started_at, ended_at, summary FROM meetings WHERE status IN ('recording', 'finalizing')
+    SELECT id, status, started_at, ended_at, summary, speaker_refinement FROM meetings WHERE status IN ('recording', 'finalizing')
   `);
 
   const stmtGetSegmentSummary = db.prepare(`
@@ -807,6 +837,17 @@ export function createMeetingRepository(
 
     finalizeMeeting(meetingId: string, input: FinalizeMeetingInput): boolean {
       const status = MeetingStatusSchema.parse(input.status ?? "done");
+      if (input.speakerRefinement !== undefined) {
+        const refinement = SpeakerRefinementStatusSchema.parse(input.speakerRefinement);
+        const info = stmtFinalizeMeetingWithRefinement.run(
+          input.endedAt,
+          Math.max(0, Math.round(input.durationMs)),
+          status,
+          refinement,
+          meetingId,
+        );
+        return info.changes > 0;
+      }
       const info = stmtFinalizeMeeting.run(
         input.endedAt,
         Math.max(0, Math.round(input.durationMs)),
@@ -814,6 +855,51 @@ export function createMeetingRepository(
         meetingId,
       );
       return info.changes > 0;
+    },
+
+    completeSpeakerRefinement(meetingId: string, status: "skipped" | "failed"): boolean {
+      const tx = db.transaction((): boolean => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (
+          !existing ||
+          existing.status !== "finalizing" ||
+          existing.speaker_refinement !== "pending"
+        ) {
+          return false;
+        }
+        stmtSetSpeakerRefinement.run(status, meetingId);
+        return true;
+      });
+      return tx();
+    },
+
+    applyRefinedSpeakers(
+      meetingId: string,
+      updates: ReadonlyArray<{ id: string; speaker: string }>,
+    ): ApplyRefinedSpeakersResult {
+      const tx = db.transaction((): ApplyRefinedSpeakersResult => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return { outcome: "missing" };
+        }
+        if (existing.status !== "finalizing" || existing.speaker_refinement !== "pending") {
+          return { outcome: "not_pending" };
+        }
+
+        const customNames = stmtGetSpeakerNames.all(meetingId) as RawSpeakerNameRow[];
+        if (customNames.length > 0) {
+          stmtSetSpeakerRefinement.run("skipped", meetingId);
+          return { outcome: "skipped_custom_names" };
+        }
+
+        for (const item of updates) {
+          stmtUpdateSegmentSpeaker.run(item.speaker, item.id, meetingId);
+        }
+        stmtSetSpeakerRefinement.run("done", meetingId);
+        indexMeetingInternal(meetingId);
+        return { outcome: "done" };
+      });
+      return tx();
     },
 
     recoverStaleMeetings(): StaleRecoveryResult {
@@ -824,10 +910,15 @@ export function createMeetingRepository(
           started_at: string;
           ended_at: string | null;
           summary: string | null;
+          speaker_refinement: string | null;
         }>;
         const notesPendingIds: string[] = [];
 
         for (const row of stale) {
+          if (row.speaker_refinement === "pending") {
+            stmtSetSpeakerRefinement.run("failed", row.id);
+          }
+
           const seg = stmtGetSegmentSummary.get(row.id) as {
             seg_count: number;
             max_end_ms: number | null;

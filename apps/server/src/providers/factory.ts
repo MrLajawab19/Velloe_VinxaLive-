@@ -1,5 +1,6 @@
 import type { Meeting } from "@vinxa/shared";
 import type { ServerEnv } from "../env.js";
+import { DeepgramRefinementClient, type SpeakerRefinementClient } from "./deepgram-refinement.js";
 import { DeepgramSttProvider } from "./deepgram-stt.js";
 import type { LlmProvider } from "./llm.js";
 import { AnthropicLlmProvider } from "./llm-anthropic.js";
@@ -68,6 +69,23 @@ export function createSttProvider(
         `STT provider "${env.STT_PROVIDER}" is not implemented yet. Use STT_PROVIDER=mock or deepgram.`,
       );
   }
+}
+
+/**
+ * Selects the post-recording speaker refinement client when enabled and supported by STT_PROVIDER.
+ */
+export function createSpeakerRefinementClient(
+  env: Pick<ServerEnv, "STT_PROVIDER" | "SPEAKER_REFINEMENT"> &
+    Partial<Pick<ServerEnv, "STT_API_KEY">>,
+): SpeakerRefinementClient | null {
+  if (env.SPEAKER_REFINEMENT === "off" || env.STT_PROVIDER !== "deepgram") {
+    return null;
+  }
+  const apiKey = env.STT_API_KEY?.trim() ?? "";
+  if (!apiKey) {
+    throw new Error("STT_API_KEY is required when STT_PROVIDER=deepgram");
+  }
+  return new DeepgramRefinementClient({ apiKey });
 }
 
 /**

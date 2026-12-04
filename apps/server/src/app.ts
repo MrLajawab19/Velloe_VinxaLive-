@@ -8,11 +8,21 @@ import { openDatabase } from "./db/connection.js";
 import { createMeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
 import { NotesJobManager } from "./notes/pipeline.js";
-import { createResolveProviders, type ResolveProvidersFn } from "./providers/factory.js";
+import type { SpeakerRefinementClient } from "./providers/deepgram-refinement.js";
+import {
+  createResolveProviders,
+  createSpeakerRefinementClient,
+  type ResolveProvidersFn,
+} from "./providers/factory.js";
 import type { LlmProvider } from "./providers/llm.js";
 import type { SttProvider } from "./providers/stt.js";
 import { registerAskRoutes } from "./routes/ask.js";
 import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
+import {
+  GlobalRefinementBufferTracker,
+  REFINEMENT_BYTES_PER_SECOND,
+  SpeakerRefinementManager,
+} from "./stt/refinement.js";
 import { registerMeetingStreamRoute } from "./ws/stream.js";
 
 export interface BuildAppOptions {
@@ -21,10 +31,16 @@ export interface BuildAppOptions {
   resolveProviders?: ResolveProvidersFn;
   createSttProvider?: (env: ServerEnv) => SttProvider;
   createLlmProvider?: (env: ServerEnv) => LlmProvider;
+  createRefinementClient?: (env: ServerEnv) => SpeakerRefinementClient | null;
   notesManager?: NotesJobManager;
+  refinementManager?: SpeakerRefinementManager;
   runStartupNotes?: boolean;
   notesAttemptTimeoutMs?: number;
   notesMaxConcurrency?: number;
+  refinementAttemptTimeoutMs?: number;
+  refinementMaxConcurrency?: number;
+  maxRefinementSessionBytes?: number;
+  maxRefinementTotalBytes?: number;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
   maxRecordingMs?: number;
@@ -93,6 +109,37 @@ export async function buildApp(
       maxConcurrency: options.notesMaxConcurrency,
     });
 
+  const getRefinementClient = (meeting: { isDemo: boolean }): SpeakerRefinementClient | null => {
+    if (meeting.isDemo || env.SPEAKER_REFINEMENT === "off") {
+      return null;
+    }
+    if (options.createRefinementClient) {
+      return options.createRefinementClient(env);
+    }
+    return createSpeakerRefinementClient(env);
+  };
+
+  const maxRefinementSessionBytes =
+    options.maxRefinementSessionBytes ??
+    env.SPEAKER_REFINEMENT_MAX_MINUTES * 60 * REFINEMENT_BYTES_PER_SECOND;
+  const maxRefinementTotalBytes =
+    options.maxRefinementTotalBytes ?? env.SPEAKER_REFINEMENT_MAX_TOTAL_MB * 1024 * 1024;
+  const refinementBufferTracker = new GlobalRefinementBufferTracker(
+    maxRefinementSessionBytes,
+    maxRefinementTotalBytes,
+  );
+  const refinementManager =
+    options.refinementManager ??
+    new SpeakerRefinementManager({
+      repo,
+      getRefinementClient,
+      notesManager,
+      isDbOpen: () => db.open,
+      logger: app.log,
+      attemptTimeoutMs: options.refinementAttemptTimeoutMs,
+      maxConcurrency: options.refinementMaxConcurrency,
+    });
+
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",
     { parseAs: "string" },
@@ -154,6 +201,7 @@ export async function buildApp(
   registerMeetingRoutes(app, repo, {
     publicBaseUrl: env.PUBLIC_BASE_URL,
     notesManager,
+    refinementManager,
     isStreamActive: (meetingId) => isStreamActive(meetingId),
   });
   registerAskRoutes(app, repo, {
@@ -166,15 +214,19 @@ export async function buildApp(
     env,
     resolveProviders,
     notesManager,
+    refinementManager,
+    bufferTracker: refinementBufferTracker,
+    getRefinementClient,
     ...(options.sttBackoffMs ? { sttBackoffMs: options.sttBackoffMs } : {}),
     ...(options.sttMaxBufferBytes ? { sttMaxBufferBytes: options.sttMaxBufferBytes } : {}),
     ...(options.maxRecordingMs ? { maxRecordingMs: options.maxRecordingMs } : {}),
   });
   isStreamActive = streamHandle.isStreamActive;
 
-  // Wait for active WS finalizations (registered above), then drain/abort pending notes jobs up to 10s,
-  // and only then close SQLite so running jobs never hit a closed DB.
+  // Wait for active WS finalizations, abort/drain refinement jobs and release audio buffers,
+  // drain/abort pending notes jobs up to 10s, and only then close SQLite.
   app.addHook("onClose", async () => {
+    await refinementManager.shutdown(10_000);
     await notesManager.shutdown(10_000);
     if (ownsDb && db.open) {
       db.close();

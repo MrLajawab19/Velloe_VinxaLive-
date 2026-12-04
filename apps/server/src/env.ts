@@ -85,6 +85,15 @@ export const EnvSchema = z
       emptyToUndefined,
       z.coerce.number().int().min(1).max(600).default(120),
     ),
+    SPEAKER_REFINEMENT: z.preprocess(emptyToUndefined, z.enum(["auto", "off"]).default("auto")),
+    SPEAKER_REFINEMENT_MAX_MINUTES: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(1).max(120).default(30),
+    ),
+    SPEAKER_REFINEMENT_MAX_TOTAL_MB: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(1).max(2048).default(256),
+    ),
     WEBHOOK_SIGNING_SECRET: z.string().default(""),
   })
   .superRefine((data, ctx) => {

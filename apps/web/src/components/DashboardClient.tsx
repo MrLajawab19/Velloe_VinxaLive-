@@ -40,12 +40,19 @@ type SearchState =
   | { status: "ready"; results: SearchResultItem[]; query: string }
   | { status: "error"; message: string };
 
-function getHomeStatusBadge(status: Meeting["status"]): { label: string; className: string } {
+function getHomeStatusBadge(
+  status: Meeting["status"],
+  speakerRefinement?: Meeting["speakerRefinement"],
+): { label: string; className: string } {
   switch (status) {
     case "recording":
       return { label: "Recording", className: "bg-red-100 text-red-800" };
     case "finalizing":
-      return { label: "Generating notes", className: "bg-amber-100 text-amber-800" };
+      return {
+        label:
+          speakerRefinement === "pending" ? "Improving speaker labels..." : "Generating notes...",
+        className: "bg-amber-100 text-amber-800",
+      };
     case "done":
       return { label: "Ready", className: "bg-emerald-100 text-emerald-800" };
     case "notes_failed":
@@ -481,7 +488,7 @@ export function DashboardClient() {
             {meetingsState.status === "ready" && meetingsState.meetings.length > 0 && (
               <ul className="mt-3 space-y-3">
                 {meetingsState.meetings.map((meeting) => {
-                  const badge = getHomeStatusBadge(meeting.status);
+                  const badge = getHomeStatusBadge(meeting.status, meeting.speakerRefinement);
                   return (
                     <li
                       key={meeting.id}

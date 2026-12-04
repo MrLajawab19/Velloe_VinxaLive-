@@ -123,6 +123,9 @@ export function sanitizeSingleLineInput(raw: string): string {
   return kept.join("").replace(/\s+/g, " ").trim();
 }
 
+export const SpeakerRefinementStatusSchema = z.enum(["pending", "done", "skipped", "failed"]);
+export type SpeakerRefinementStatus = z.infer<typeof SpeakerRefinementStatusSchema>;
+
 export const MeetingSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -136,6 +139,7 @@ export const MeetingSchema = z.object({
   durationMs: z.number().nonnegative().nullable(),
   summary: z.string().nullable(),
   lastNotesError: z.string().nullable().default(null),
+  speakerRefinement: SpeakerRefinementStatusSchema.nullable().default(null),
   shareToken: z.string().nullable(),
   audioPath: z.string().nullable(),
   createdAt: z.string().min(1),

@@ -71,14 +71,16 @@ By default, `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` require zero API keys.
 
 Set credentials in `.env` (never commit `.env`):
 
-- **Speech-to-Text (`STT_PROVIDER=deepgram`):** Set `STT_API_KEY=<your Deepgram key>`. Uses Deepgram `/v1/listen` (`nova-3`, 16 kHz linear16, diarization, interim results).
+- **Speech-to-Text (`STT_PROVIDER=deepgram`):** Set `STT_API_KEY=<your Deepgram key>`. Uses Deepgram `/v1/listen` (`nova-3`, 16 kHz linear16, diarization, interim results) plus optional post-recording batch diarization (`SPEAKER_REFINEMENT=auto|off`, default `auto`, using `diarize_model=v2` with automatic HTTP `400` fallback to `diarize=true`).
 - **Notes LLM (`LLM_PROVIDER=gemini | openai | anthropic`):** Set `LLM_API_KEY=<your key>`, set `LLM_MODEL=<model id from your provider's docs>`, and optionally override `LLM_ENDPOINT`.
-- **Credit safety cap:** `MAX_RECORDING_MINUTES` (default `120`, range `1`–`600`).
+- **Credit & RAM safety caps:** `MAX_RECORDING_MINUTES` (default `120`, range `1`–`600`); for post-recording refinement (`SPEAKER_REFINEMENT=auto`), server processes hold 16 kHz mono PCM16 frames strictly in memory (**~1.9 MB/min**) up to `SPEAKER_REFINEMENT_MAX_MINUTES` (default `30`) per session and `SPEAKER_REFINEMENT_MAX_TOTAL_MB` (default `256`) globally, releasing memory immediately when refinement completes, skips, fails, or cancels.
 
 Before recording with real keys, smoke-check connectivity safely (prints `OK` or `FAIL (<errorClass>)` without leaking keys):
 
 ```bash
 npm run check:providers
+# Also verify post-recording diarization (sends 2s silent in-memory WAV; reports HTTP status + mode only)
+npm run check:providers -- --refinement
 ```
 
 To switch back to offline mock mode anytime, set `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` in `.env` and restart `npm run dev`.
@@ -162,7 +164,7 @@ docs/          PRD, architecture, privacy, dependencies, manual test & demo runb
 ## Known Limitations
 
 - **Mock providers by default:** Real speech and LLM calls require configuring cloud credentials in `.env`; live cloud speech latency has not yet been benchmarked (`docs/LATENCY.md` currently holds mock replay only: `[FILL IN p50/p95 after real test]`).
-- **Audio is streamed, not stored:** Audio frames stream to the active STT provider and are not persisted to disk (`POST /api/meetings/:id/audio` is not implemented).
+- **Audio is streamed, not stored:** Audio frames stream to the active STT provider and are never persisted to disk (`POST /api/meetings/:id/audio` is not implemented). With live cloud providers and `SPEAKER_REFINEMENT=auto`, raw 16 kHz PCM16 (~1.9 MB/min) is held temporarily in server RAM only until post-recording speaker refinement finishes or is cancelled, up to configured per-session and global caps.
 - **No user authentication:** Intended for local/single-operator hackathon use; anyone reaching the server sees the library. Do not deploy publicly without adding auth.
 - **Desktop Chrome & Edge only:** Live capture relies on `AudioWorklet` and Chrome/Edge tab audio (`getDisplayMedia`); unsupported browsers see an incompatibility notice (Demo Mode remains usable).
 - **Unbuilt stretch/secondary adapters:** `whisper-local` sidecar (`apps/stt-sidecar`), `assemblyai` / `azure` STT adapters, highlights UI/persistence, webhook action-item push, semantic/vector-embedding search (Ask uses SQLite FTS5 keyword + overlap retrieval), and multi-language auto-translation are not built.

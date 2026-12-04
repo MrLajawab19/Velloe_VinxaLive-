@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../db/connection.js";
 import { runMigrations } from "../db/migrations.js";
@@ -36,11 +37,11 @@ describe("SQLite database & repository", () => {
       expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(db.pragma("secure_delete", { simple: true })).toBe(1);
       expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
-      expect(db.pragma("user_version", { simple: true })).toBe(4);
+      expect(db.pragma("user_version", { simple: true })).toBe(5);
 
       // Running migrations twice must be idempotent.
       expect(() => runMigrations(db)).not.toThrow();
-      expect(db.pragma("user_version", { simple: true })).toBe(4);
+      expect(db.pragma("user_version", { simple: true })).toBe(5);
 
       const repo = createMeetingRepository(db, { audioDir });
       const created = repo.createMeeting({ source: "mic", language: "en" });
@@ -238,6 +239,78 @@ describe("SQLite database & repository", () => {
       }
     } finally {
       db.close();
+    }
+  });
+
+  it("upgrades an existing v4 database cleanly to v5 without duplicate columns", () => {
+    const { dbPath, audioDir } = makeTempEnv();
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const legacyDb = new Database(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE meetings (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source TEXT NOT NULL,
+        language TEXT NOT NULL,
+        consent_at TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        summary TEXT,
+        share_token TEXT UNIQUE,
+        audio_path TEXT,
+        created_at TEXT NOT NULL,
+        last_notes_error TEXT,
+        is_demo INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE segments (
+        id TEXT PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        idx INTEGER NOT NULL,
+        speaker TEXT NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        text TEXT NOT NULL
+      );
+      CREATE TABLE decisions (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL);
+      CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT, due TEXT);
+      CREATE TABLE highlights (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, at_ms INTEGER NOT NULL, label TEXT NOT NULL);
+      CREATE TABLE speaker_names (meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY (meeting_id, speaker));
+      CREATE VIRTUAL TABLE search_idx USING fts5(meeting_id UNINDEXED, title, summary, segments_text, decisions_text, action_items_text);
+      CREATE TABLE chat_messages (
+        id TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        meeting_id TEXT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        mode TEXT NULL,
+        found INTEGER NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE chat_message_sources (
+        message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        meeting_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        idx INTEGER NOT NULL
+      );
+    `);
+    legacyDb.pragma("user_version = 4");
+    legacyDb.close();
+
+    const upgraded = openDatabase(dbPath);
+    try {
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(5);
+      const cols = upgraded.pragma("table_info('meetings')") as Array<{ name: string }>;
+      const colCount = cols.filter((c) => c.name === "speaker_refinement").length;
+      expect(colCount).toBe(1);
+
+      expect(() => runMigrations(upgraded)).not.toThrow();
+      const repo = createMeetingRepository(upgraded, { audioDir });
+      const meeting = repo.createMeeting({ source: "mic", language: "en" });
+      expect(meeting.speakerRefinement).toBeNull();
+    } finally {
+      upgraded.close();
     }
   });
 });
