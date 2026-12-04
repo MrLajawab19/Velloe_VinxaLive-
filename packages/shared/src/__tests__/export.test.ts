@@ -32,6 +32,8 @@ function makeSampleMeeting(overrides: Partial<MeetingDetail> = {}): MeetingDetai
     durationMs: 305_000,
     summary: "Reviewed milestones and assigned launch checks.",
     lastNotesError: null,
+    speakerRefinement: null,
+    notesLanguage: "en",
     shareToken: null,
     audioPath: null,
     createdAt: "2026-12-03T10:00:00.000Z",
@@ -139,6 +141,8 @@ describe("Export helpers", () => {
     const lines = md.split("\n");
 
     expect(lines[0]).toBe("# Line 1 # Injected Heading");
+    expect(md).toContain("- **Language:** English");
+    expect(md).toContain("- **Notes language:** English");
     expect(md.indexOf("## Summary")).toBeLessThan(md.indexOf("## Decisions"));
     expect(md.indexOf("## Decisions")).toBeLessThan(md.indexOf("## Action items"));
     expect(md.indexOf("## Action items")).toBeLessThan(md.indexOf("## Transcript"));

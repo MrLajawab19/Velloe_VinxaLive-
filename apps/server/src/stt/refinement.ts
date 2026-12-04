@@ -351,10 +351,7 @@ export class SpeakerRefinementManager {
     }
 
     // Single-flight per meeting: if already queued or running, reject duplicate without touching buffer in flight.
-    if (
-      this.activeJobs.has(meetingId) ||
-      this.pendingQueue.some((item) => item.meetingId === meetingId)
-    ) {
+    if (this.isRunning(meetingId)) {
       ownedAudio.release();
       return;
     }
@@ -364,6 +361,13 @@ export class SpeakerRefinementManager {
     this.ownedBuffers.set(meetingId, ownedAudio);
     this.pendingQueue.push({ meetingId, token });
     this.drainQueue();
+  }
+
+  isRunning(meetingId: string): boolean {
+    return (
+      this.activeJobs.has(meetingId) ||
+      this.pendingQueue.some((item) => item.meetingId === meetingId)
+    );
   }
 
   cancel(meetingId: string): void {

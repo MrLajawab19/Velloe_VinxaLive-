@@ -1,6 +1,8 @@
 import {
   formatDurationHuman,
   formatMeetingSourceDisplay,
+  formatNotesLanguageLabel,
+  formatSpokenLanguageLabel,
   formatTranscriptLineParts,
   resolveSpeakerDisplayName,
 } from "@vinxa/shared";
@@ -79,7 +81,9 @@ export default async function SharedMeetingPage({
           <h1 className="text-2xl font-semibold text-slate-900">{meeting.title}</h1>
           <p className="mt-1 text-xs text-slate-600">
             {new Date(meeting.startedAt).toUTCString()} &middot;{" "}
-            {formatMeetingSourceDisplay(meeting.source, meeting.isDemo)} &middot; {meeting.language}
+            {formatMeetingSourceDisplay(meeting.source, meeting.isDemo)} &middot;{" "}
+            {formatSpokenLanguageLabel(meeting.language)} &middot; Notes:{" "}
+            {formatNotesLanguageLabel(meeting.notesLanguage)}
             {meeting.durationMs !== null
               ? ` · Duration ${formatDurationHuman(meeting.durationMs)}`
               : ""}

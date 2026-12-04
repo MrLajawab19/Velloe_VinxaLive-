@@ -1,3 +1,4 @@
+import { mapSpokenLanguageToProviderParams, SpokenLanguageSchema } from "@vinxa/shared";
 import { scrubSttSecrets, SttAuthError } from "./deepgram-stt.js";
 
 const DEFAULT_PRE_RECORDED_URL = "https://api.deepgram.com/v1/listen";
@@ -60,11 +61,16 @@ export function buildDeepgramRefinementUrl(args: {
   diarizeMode?: DeepgramRefinementDiarizeMode;
   baseUrl?: string;
 }): string {
+  const parsedMode = SpokenLanguageSchema.safeParse(args.language);
+  const mapped = parsedMode.success
+    ? mapSpokenLanguageToProviderParams(parsedMode.data, "deepgram")
+    : { model: DEFAULT_MODEL, language: args.language.trim() || "en" };
+
   const url = new URL(args.baseUrl ?? DEFAULT_PRE_RECORDED_URL);
-  url.searchParams.set("model", args.model ?? DEFAULT_MODEL);
+  url.searchParams.set("model", args.model ?? mapped.model);
   url.searchParams.set("punctuate", "true");
   url.searchParams.set("smart_format", "true");
-  url.searchParams.set("language", args.language.trim() || "en");
+  url.searchParams.set("language", mapped.language);
 
   if (args.diarizeMode === "legacy_true") {
     url.searchParams.set("diarize", "true");

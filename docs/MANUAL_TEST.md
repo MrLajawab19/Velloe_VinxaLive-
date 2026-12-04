@@ -147,3 +147,13 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
 34. **[Needs human check] Hard delete during refinement & consent copy:**
     - Confirm consent prompts for `mic`, `tab`, and `both` on `/record` explain that audio is sent a second time after Stop with live cloud providers and kept in server memory only.
     - Delete a meeting while `"Improving speaker labels..."` is active and confirm deletion succeeds with HTTP `200`, the meeting disappears cleanly, and no lingering notes or stale records return.
+
+## Phase 10 (Stage 3): Spoken Language Modes & Notes Language
+
+35. **[Needs human check] Spoken language verification (`npm run check:providers -- --languages`):**
+    - With real Deepgram credentials in `.env`, run `npm run check:providers -- --languages` and verify `en`, `hi`, and `multi` across both streaming WS and pre-recorded calls (confirm HTTP/close status & error class only).
+36. **[Needs human check] Spoken-language & Hinglish notes test on `/record`:**
+    - Select **Hindi + English (mixed)** (`multi`) as spoken language mode (verify note about Devanagari script & lag) and **Hinglish (Roman script)** (`hi-latn`) as notes language; confirm title, summary, decisions, and action items generate in Romanized Hinglish with speaker/participant names intact.
+37. **[Needs human check] Regenerate notes in another language & PDF font coverage check:**
+    - On `/meetings/[id]`, select **Hindi** (`hi`) and click **Regenerate notes in Hindi** -> verify notes regenerate in Devanagari Hindi, Markdown export includes `Notes language: Hindi`, and PDF renders Latin + Devanagari cleanly.
+    - Also test regenerating in **Japanese** (`ja`) -> verify **Export PDF** is disabled with the unsupported-script explanation while **Export Markdown** and the web page display Japanese cleanly, and that a simulated regeneration failure preserves previous notes and previous `notes_language`.

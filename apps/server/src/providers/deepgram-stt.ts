@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { mapSpokenLanguageToProviderParams, SpokenLanguageSchema } from "@vinxa/shared";
 import type { SttProvider, SttResult, SttSession } from "./stt.js";
 
 const DEEPGRAM_WS_URL = "wss://api.deepgram.com/v1/listen";
@@ -250,8 +251,13 @@ export function buildDeepgramListenUrl(args: {
   model?: string;
   baseUrl?: string;
 }): string {
+  const parsedMode = SpokenLanguageSchema.safeParse(args.language);
+  const mapped = parsedMode.success
+    ? mapSpokenLanguageToProviderParams(parsedMode.data, "deepgram")
+    : { model: DEFAULT_MODEL, language: args.language.trim() || "en" };
+
   const url = new URL(args.baseUrl ?? DEEPGRAM_WS_URL);
-  url.searchParams.set("model", args.model ?? DEFAULT_MODEL);
+  url.searchParams.set("model", args.model ?? mapped.model);
   url.searchParams.set("encoding", "linear16");
   url.searchParams.set("sample_rate", "16000");
   url.searchParams.set("channels", "1");
@@ -261,7 +267,7 @@ export function buildDeepgramListenUrl(args: {
   url.searchParams.set("smart_format", "true");
   url.searchParams.set("endpointing", "300");
   url.searchParams.set("utterance_end_ms", "1000");
-  url.searchParams.set("language", args.language.trim() || "en");
+  url.searchParams.set("language", mapped.language);
   return url.toString();
 }
 

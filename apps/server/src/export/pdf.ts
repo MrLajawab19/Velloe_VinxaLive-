@@ -4,12 +4,25 @@ import {
   collapseSingleLine,
   formatDurationHuman,
   formatMeetingSourceDisplay,
+  formatNotesLanguageLabel,
+  formatSpokenLanguageLabel,
   formatTranscriptLineParts,
+  isPdfNotesLanguageSupported,
   type MeetingDetail,
   resolveSpeakerDisplayName,
 } from "@vinxa/shared";
 import PDFDocument from "pdfkit";
 import { REPO_ROOT } from "../env.js";
+
+export class PdfUnsupportedLanguageError extends Error {
+  constructor(readonly notesLanguage: string) {
+    const label = formatNotesLanguageLabel(notesLanguage);
+    super(
+      `PDF export is not available for ${label} notes because the bundled fonts only cover Latin and Devanagari scripts. Use Markdown export or copy from the web page instead.`,
+    );
+    this.name = "PdfUnsupportedLanguageError";
+  }
+}
 
 export type FontScript = "latin" | "devanagari";
 
@@ -214,6 +227,10 @@ export async function generateMeetingPdfBuffer(
   meeting: MeetingDetail,
   options: GeneratePdfOptions = {},
 ): Promise<Buffer> {
+  const notesLang = meeting.notesLanguage ?? "en";
+  if (!isPdfNotesLanguageSupported(notesLang)) {
+    throw new PdfUnsupportedLanguageError(notesLang);
+  }
   const safeTitle = collapseSingleLine(meeting.title) || "Untitled meeting";
 
   const doc = new PDFDocument({
@@ -360,7 +377,8 @@ export async function generateMeetingPdfBuffer(
     `Date: ${collapseSingleLine(meeting.startedAt)}`,
     `Duration: ${formatDurationHuman(meeting.durationMs)}`,
     `Source: ${formatMeetingSourceDisplay(meeting.source, meeting.isDemo)}`,
-    `Language: ${collapseSingleLine(meeting.language) || "unknown"}`,
+    `Language: ${collapseSingleLine(formatSpokenLanguageLabel(meeting.language)) || "unknown"}`,
+    `Notes language: ${collapseSingleLine(formatNotesLanguageLabel(meeting.notesLanguage ?? "en")) || "English"}`,
   ];
   for (const meta of metadataLines) {
     writeStyledRuns(meta, {

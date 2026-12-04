@@ -137,6 +137,15 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 6,
+    name: "add_notes_language",
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE meetings ADD COLUMN notes_language TEXT NOT NULL DEFAULT 'en';
+      `);
+    },
+  },
 ];
 
 /**

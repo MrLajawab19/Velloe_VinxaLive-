@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "../db/connection.js";
 import { runMigrations } from "../db/migrations.js";
-import { createMeetingRepository } from "../db/repository.js";
+import { buildSafeFtsQuery, createMeetingRepository } from "../db/repository.js";
 
 const tempDirs: string[] = [];
 
@@ -37,11 +37,11 @@ describe("SQLite database & repository", () => {
       expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(db.pragma("secure_delete", { simple: true })).toBe(1);
       expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
-      expect(db.pragma("user_version", { simple: true })).toBe(5);
+      expect(db.pragma("user_version", { simple: true })).toBe(6);
 
       // Running migrations twice must be idempotent.
       expect(() => runMigrations(db)).not.toThrow();
-      expect(db.pragma("user_version", { simple: true })).toBe(5);
+      expect(db.pragma("user_version", { simple: true })).toBe(6);
 
       const repo = createMeetingRepository(db, { audioDir });
       const created = repo.createMeeting({ source: "mic", language: "en" });
@@ -242,7 +242,7 @@ describe("SQLite database & repository", () => {
     }
   });
 
-  it("upgrades an existing v4 database cleanly to v5 without duplicate columns", () => {
+  it("upgrades an existing v4 database cleanly to v6 without duplicate columns", () => {
     const { dbPath, audioDir } = makeTempEnv();
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     const legacyDb = new Database(dbPath);
@@ -300,17 +300,127 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(5);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(6);
       const cols = upgraded.pragma("table_info('meetings')") as Array<{ name: string }>;
-      const colCount = cols.filter((c) => c.name === "speaker_refinement").length;
-      expect(colCount).toBe(1);
+      expect(cols.filter((c) => c.name === "speaker_refinement")).toHaveLength(1);
+      expect(cols.filter((c) => c.name === "notes_language")).toHaveLength(1);
 
       expect(() => runMigrations(upgraded)).not.toThrow();
       const repo = createMeetingRepository(upgraded, { audioDir });
       const meeting = repo.createMeeting({ source: "mic", language: "en" });
       expect(meeting.speakerRefinement).toBeNull();
+      expect(meeting.notesLanguage).toBe("en");
     } finally {
       upgraded.close();
+    }
+  });
+
+  it("upgrades an existing v5 database to v6 cleanly and loads old rows with default notesLanguage", () => {
+    const { dbPath, audioDir } = makeTempEnv();
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const v5Db = new Database(dbPath);
+    v5Db.exec(`
+      CREATE TABLE meetings (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source TEXT NOT NULL,
+        language TEXT NOT NULL,
+        consent_at TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        summary TEXT,
+        share_token TEXT UNIQUE,
+        audio_path TEXT,
+        created_at TEXT NOT NULL,
+        last_notes_error TEXT,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        speaker_refinement TEXT NULL
+      );
+      CREATE TABLE segments (
+        id TEXT PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        idx INTEGER NOT NULL,
+        speaker TEXT NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        text TEXT NOT NULL
+      );
+      CREATE TABLE decisions (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL);
+      CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT, due TEXT);
+      CREATE TABLE highlights (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, at_ms INTEGER NOT NULL, label TEXT NOT NULL);
+      CREATE TABLE speaker_names (meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY (meeting_id, speaker));
+      CREATE VIRTUAL TABLE search_idx USING fts5(meeting_id UNINDEXED, title, summary, segments_text, decisions_text, action_items_text);
+      CREATE TABLE chat_messages (
+        id TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        meeting_id TEXT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        mode TEXT NULL,
+        found INTEGER NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE chat_message_sources (
+        message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        meeting_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        idx INTEGER NOT NULL
+      );
+      INSERT INTO meetings (id, title, status, source, language, consent_at, started_at, created_at)
+      VALUES ('old-v5-id', 'Legacy Call', 'done', 'mic', 'en', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z');
+    `);
+    v5Db.pragma("user_version = 5");
+    v5Db.close();
+
+    const upgraded = openDatabase(dbPath);
+    try {
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(6);
+      const repo = createMeetingRepository(upgraded, { audioDir });
+      const oldRow = repo.getMeeting("old-v5-id");
+      expect(oldRow).not.toBeNull();
+      expect(oldRow?.language).toBe("en");
+      expect(oldRow?.notesLanguage).toBe("en");
+      expect(
+        repo.listMeetings().some((m) => m.id === "old-v5-id" && m.notesLanguage === "en"),
+      ).toBe(true);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("keeps Devanagari combining marks intact in FTS queries so a Hindi query finds a Hindi transcript line", () => {
+    const { dbPath, audioDir } = makeTempEnv();
+    const db = openDatabase(dbPath);
+    try {
+      expect(buildSafeFtsQuery("तैयारी")).toBe('"तैयारी"*');
+      const repo = createMeetingRepository(db, { audioDir });
+      const m = repo.createMeeting({ source: "mic", language: "hi" });
+      repo.insertSegment({
+        meetingId: m.id,
+        idx: 0,
+        speaker: "Speaker 1",
+        startMs: 0,
+        endMs: 2500,
+        text: "अगले हफ्ते रिलीज़ की तैयारी और निर्णय पूरे होंगे।",
+      });
+      repo.setNotes(m.id, {
+        title: "हिंदी समीक्षा",
+        summary: "रिलीज़ की तैयारी पर चर्चा हुई।",
+        decisions: ["शुक्रवार को रिलीज़ तय हुई।"],
+        actionItems: [],
+      });
+
+      const hits = repo.searchMeetings("निर्णय");
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.meetingId).toBe(m.id);
+
+      const hitsWithMatra = repo.searchMeetings("तैयारी");
+      expect(hitsWithMatra).toHaveLength(1);
+      expect(hitsWithMatra[0]?.meetingId).toBe(m.id);
+    } finally {
+      db.close();
     }
   });
 });

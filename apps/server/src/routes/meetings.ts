@@ -2,16 +2,26 @@ import {
   type ApiError,
   buildMeetingMarkdown,
   CreateMeetingBodySchema,
+  formatNotesLanguageLabel,
+  isPdfNotesLanguageSupported,
+  type LanguagesResponse,
   MeetingIdParamsSchema,
+  NOTES_LANGUAGE_META,
+  NOTES_LANGUAGES,
+  type NotesLanguage,
+  RegenerateMeetingBodySchema,
   sanitizeExportFilename,
   SearchQuerySchema,
   ShareTokenParamsSchema,
+  SPOKEN_LANGUAGE_META,
+  SPOKEN_LANGUAGES,
+  type SpokenLanguage,
   UpdateMeetingBodySchema,
 } from "@vinxa/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodError } from "zod";
 import { type MeetingRepository, MeetingValidationError } from "../db/repository.js";
-import { generateMeetingPdfBuffer } from "../export/pdf.js";
+import { generateMeetingPdfBuffer, PdfUnsupportedLanguageError } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
 import type { SpeakerRefinementManager } from "../stt/refinement.js";
 
@@ -45,8 +55,32 @@ export function registerMeetingRoutes(
     notesManager: NotesJobManager;
     refinementManager?: SpeakerRefinementManager;
     isStreamActive?: (meetingId: string) => boolean;
+    disabledSpokenLanguages?: Partial<Record<SpokenLanguage, string>>;
   },
 ): void {
+  app.get("/api/languages", async (): Promise<LanguagesResponse> => {
+    const spokenLanguages = SPOKEN_LANGUAGES.map((code) => {
+      const meta = SPOKEN_LANGUAGE_META[code];
+      const disabledReason = options.disabledSpokenLanguages?.[code];
+      return {
+        code,
+        label: meta.label,
+        enabled: !disabledReason,
+        ...(meta.note ? { note: meta.note } : {}),
+        ...(disabledReason ? { reason: disabledReason } : {}),
+      };
+    });
+    const notesLanguages = NOTES_LANGUAGES.map((code) => {
+      const meta = NOTES_LANGUAGE_META[code];
+      return {
+        code,
+        label: meta.label,
+        pdfSupported: meta.pdfSupported,
+      };
+    });
+    return { spokenLanguages, notesLanguages };
+  });
+
   app.get("/api/search", async (request, reply) => {
     const parsed = SearchQuerySchema.safeParse(request.query);
     if (!parsed.success) {
@@ -62,9 +96,20 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
     }
 
+    const disabledReason = options.disabledSpokenLanguages?.[parsed.data.language];
+    if (disabledReason) {
+      return sendApiError(
+        reply,
+        400,
+        "unsupported_language",
+        `Spoken language "${parsed.data.language}" is disabled: ${disabledReason}`,
+      );
+    }
+
     const meeting = repo.createMeeting({
       source: parsed.data.source,
       language: parsed.data.language,
+      notesLanguage: parsed.data.notesLanguage,
       isDemo: parsed.data.demo,
     });
     return reply.code(201).send({ id: meeting.id });
@@ -121,6 +166,15 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
     }
 
+    let requestedNotesLanguage: NotesLanguage | undefined;
+    if (request.body !== undefined) {
+      const body = RegenerateMeetingBodySchema.safeParse(request.body);
+      if (!body.success) {
+        return sendApiError(reply, 400, "validation_error", formatZodError(body.error));
+      }
+      requestedNotesLanguage = body.data.notesLanguage;
+    }
+
     const meetingId = params.data.id;
     const meeting = repo.getMeeting(meetingId);
     if (!meeting) {
@@ -130,6 +184,8 @@ export function registerMeetingRoutes(
     if (
       meeting.status === "recording" ||
       meeting.status === "finalizing" ||
+      meeting.speakerRefinement === "pending" ||
+      options.refinementManager?.isRunning(meetingId) ||
       options.notesManager.isRunning(meetingId)
     ) {
       return sendApiError(
@@ -154,8 +210,11 @@ export function registerMeetingRoutes(
     }
 
     repo.setStatus(meetingId, "finalizing");
-    const queued = options.notesManager.enqueue(meetingId);
+    const queued = options.notesManager.enqueue(meetingId, {
+      notesLanguage: requestedNotesLanguage,
+    });
     if (!queued) {
+      repo.setStatus(meetingId, meeting.status);
       return sendApiError(reply, 409, "conflict", "Notes generation is already running");
     }
 
@@ -276,6 +335,16 @@ export function registerMeetingRoutes(
       );
     }
 
+    if (!isPdfNotesLanguageSupported(meeting.notesLanguage)) {
+      const label = formatNotesLanguageLabel(meeting.notesLanguage);
+      return sendApiError(
+        reply,
+        400,
+        "pdf_language_unsupported",
+        `PDF export is not available for ${label} notes because the bundled fonts only cover Latin and Devanagari scripts. Use Markdown export or copy from the web page instead.`,
+      );
+    }
+
     try {
       const pdfBuffer = await generateMeetingPdfBuffer(meeting, { logger: app.log });
       const { contentDisposition } = sanitizeExportFilename(meeting.title, "pdf");
@@ -286,6 +355,9 @@ export function registerMeetingRoutes(
       reply.header("X-Content-Type-Options", "nosniff");
       return reply.send(pdfBuffer);
     } catch (err) {
+      if (err instanceof PdfUnsupportedLanguageError) {
+        return sendApiError(reply, 400, "pdf_language_unsupported", err.message);
+      }
       const errorClass = err instanceof Error ? err.name : "Error";
       app.log.error({ meetingId: meeting.id, errorClass }, "Failed to generate PDF export");
       return sendApiError(reply, 500, "export_failed", "Could not generate PDF export.");

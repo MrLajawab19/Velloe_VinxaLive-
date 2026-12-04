@@ -41,6 +41,8 @@ function makeMeetingDetail(overrides: Partial<MeetingDetail> = {}): MeetingDetai
     durationMs: 120_000,
     summary: "Discussed Q4 shipping dates and assigned verification tasks.",
     lastNotesError: null,
+    speakerRefinement: null,
+    notesLanguage: "en",
     shareToken: null,
     audioPath: null,
     createdAt: "2026-12-03T10:00:00.000Z",

@@ -1,4 +1,9 @@
-import type { MeetingDetail, MeetingSource } from "./meeting.js";
+import {
+  formatNotesLanguageLabel,
+  formatSpokenLanguageLabel,
+  type MeetingDetail,
+  type MeetingSource,
+} from "./meeting.js";
 
 const WINDOWS_RESERVED_NAMES = new Set([
   "CON",
@@ -314,7 +319,10 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
   const dateDisplay = collapseSingleLine(meeting.startedAt);
   const durationDisplay = formatDurationHuman(meeting.durationMs);
   const sourceDisplay = formatMeetingSourceDisplay(meeting.source, meeting.isDemo);
-  const languageDisplay = collapseSingleLine(meeting.language) || "unknown";
+  const languageDisplay =
+    collapseSingleLine(formatSpokenLanguageLabel(meeting.language)) || "unknown";
+  const notesLanguageDisplay =
+    collapseSingleLine(formatNotesLanguageLabel(meeting.notesLanguage ?? "en")) || "English";
 
   const lines: string[] = [
     ...(meeting.isDemo ? ["Demo recording (simulated conversation)", ""] : []),
@@ -324,6 +332,7 @@ export function buildMeetingMarkdown(meeting: MeetingDetail): string {
     `- **Duration:** ${neutralizeMarkdownText(durationDisplay)}`,
     `- **Source:** ${neutralizeMarkdownText(sourceDisplay)}`,
     `- **Language:** ${neutralizeMarkdownText(languageDisplay)}`,
+    `- **Notes language:** ${neutralizeMarkdownText(notesLanguageDisplay)}`,
     "",
     "## Summary",
     "",

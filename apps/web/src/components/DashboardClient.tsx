@@ -2,6 +2,7 @@
 
 import {
   ApiErrorSchema,
+  formatSpokenLanguageLabel,
   type HealthProviders,
   HealthResponseSchema,
   ListMeetingsResponseSchema,
@@ -504,7 +505,7 @@ export function DashboardClient() {
                         <p className="mt-0.5 text-xs text-slate-600">
                           {new Date(meeting.startedAt).toLocaleString()} &middot;{" "}
                           {formatMeetingSourceDisplay(meeting.source, meeting.isDemo)} &middot;{" "}
-                          {meeting.language}
+                          {formatSpokenLanguageLabel(meeting.language)}
                           {meeting.durationMs !== null
                             ? ` · ${formatDurationHuman(meeting.durationMs)}`
                             : ""}

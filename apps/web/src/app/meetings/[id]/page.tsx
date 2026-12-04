@@ -4,8 +4,14 @@ import {
   ApiErrorSchema,
   formatDurationHuman,
   formatMeetingSourceDisplay,
+  formatNotesLanguageLabel,
+  formatSpokenLanguageLabel,
+  isPdfNotesLanguageSupported,
   type MeetingDetail,
   MeetingDetailSchema,
+  NOTES_LANGUAGE_META,
+  NOTES_LANGUAGES,
+  type NotesLanguage,
   parseContentDispositionFilename,
   RegenerateMeetingResponseSchema,
   resolveSpeakerDisplayName,
@@ -59,6 +65,8 @@ export default function MeetingDetailPage() {
   const [state, setState] = useState<DetailState>({ status: "loading" });
   const [pollingTimedOut, setPollingTimedOut] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [selectedRegenerateLanguage, setSelectedRegenerateLanguage] =
+    useState<NotesLanguage | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [toastError, setToastError] = useState<string | null>(null);
 
@@ -314,7 +322,10 @@ export default function MeetingDetailPage() {
     await fetchMeeting(controller.signal);
   };
 
-  const handleRegenerate = async () => {
+  const effectiveRegenerateLanguage: NotesLanguage =
+    selectedRegenerateLanguage ?? (state.status === "ready" ? state.meeting.notesLanguage : "en");
+
+  const handleRegenerate = async (targetLanguage = effectiveRegenerateLanguage) => {
     if (!id || regenerating) {
       return;
     }
@@ -323,7 +334,11 @@ export default function MeetingDetailPage() {
     try {
       const res = await fetch(
         `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/regenerate`,
-        { method: "POST" },
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ notesLanguage: targetLanguage }),
+        },
       );
       if (!res.ok) {
         const body = ApiErrorSchema.safeParse(await res.json().catch(() => null));
@@ -651,6 +666,9 @@ export default function MeetingDetailPage() {
           : null))
       : null;
 
+  const pdfLanguageSupported =
+    state.status === "ready" && isPdfNotesLanguageSupported(state.meeting.notesLanguage);
+
   const exportDisabled =
     state.status !== "ready" ||
     state.meeting.status === "recording" ||
@@ -793,7 +811,8 @@ export default function MeetingDetailPage() {
             <p className="mt-1 text-xs text-slate-600">
               Started {new Date(state.meeting.startedAt).toLocaleString()} &middot;{" "}
               {formatMeetingSourceDisplay(state.meeting.source, state.meeting.isDemo)} &middot;{" "}
-              {state.meeting.language}
+              {formatSpokenLanguageLabel(state.meeting.language)} &middot; Notes:{" "}
+              {formatNotesLanguageLabel(state.meeting.notesLanguage)}
               {state.meeting.durationMs !== null
                 ? ` · Duration ${formatDurationHuman(state.meeting.durationMs)}`
                 : ""}
@@ -810,7 +829,7 @@ export default function MeetingDetailPage() {
               </button>
               <button
                 type="button"
-                disabled={exportDisabled}
+                disabled={exportDisabled || !pdfLanguageSupported}
                 onClick={() => void handleExport("pdf")}
                 className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -839,6 +858,14 @@ export default function MeetingDetailPage() {
                 Delete
               </button>
             </div>
+            {!pdfLanguageSupported && (
+              <p className="mt-2 text-xs text-amber-800">
+                PDF export is unavailable for{" "}
+                {formatNotesLanguageLabel(state.meeting.notesLanguage)} notes because the bundled
+                fonts cover Latin and Devanagari scripts only. Markdown export and this web view
+                work normally.
+              </p>
+            )}
 
             {activeShareUrl && (
               <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
@@ -998,16 +1025,38 @@ export default function MeetingDetailPage() {
                 aria-live="polite"
                 className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
               >
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-lg font-semibold text-slate-900">Summary</h2>
-                  <button
-                    type="button"
-                    disabled={regenerating}
-                    onClick={() => void handleRegenerate()}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
-                  >
-                    {regenerating ? "Regenerating..." : "Regenerate notes"}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="regenerate-language-select" className="sr-only">
+                      Notes language for regeneration
+                    </label>
+                    <select
+                      id="regenerate-language-select"
+                      value={effectiveRegenerateLanguage}
+                      disabled={regenerating}
+                      onChange={(e) =>
+                        setSelectedRegenerateLanguage(e.target.value as NotesLanguage)
+                      }
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                    >
+                      {NOTES_LANGUAGES.map((code) => (
+                        <option key={code} value={code}>
+                          {NOTES_LANGUAGE_META[code].label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={regenerating}
+                      onClick={() => void handleRegenerate(effectiveRegenerateLanguage)}
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                    >
+                      {regenerating
+                        ? "Regenerating..."
+                        : `Regenerate notes in ${formatNotesLanguageLabel(effectiveRegenerateLanguage)}`}
+                    </button>
+                  </div>
                 </div>
                 <p className="mt-3 text-sm leading-relaxed text-slate-800">
                   {state.meeting.summary}

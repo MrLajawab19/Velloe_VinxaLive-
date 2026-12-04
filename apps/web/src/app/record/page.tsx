@@ -3,11 +3,21 @@
 import {
   computeLagMs,
   CreateMeetingResponseSchema,
+  formatNotesLanguageLabel,
   HealthResponseSchema,
+  isPdfNotesLanguageSupported,
+  LanguagesResponseSchema,
   type LatencyStats,
   type MeetingSource,
+  NOTES_LANGUAGE_META,
+  NOTES_LANGUAGES,
+  type NotesLanguage,
   RollingLatencyTracker,
   ServerWsMessageSchema,
+  SPOKEN_LANGUAGE_META,
+  SPOKEN_LANGUAGES,
+  type SpokenLanguage,
+  type SpokenLanguageCapability,
   type WsConnectionState,
 } from "@vinxa/shared";
 import Link from "next/link";
@@ -85,7 +95,19 @@ export default function RecordPage() {
   );
 
   const [mode, setMode] = useState<CaptureMode>("mic");
-  const [language, setLanguage] = useState("en");
+  const [language, setLanguage] = useState<SpokenLanguage>("en");
+  const [notesLanguage, setNotesLanguage] = useState<NotesLanguage>("en");
+  const [spokenOptions, setSpokenOptions] = useState<SpokenLanguageCapability[]>(() =>
+    SPOKEN_LANGUAGES.map((code) => {
+      const meta = SPOKEN_LANGUAGE_META[code];
+      return {
+        code,
+        label: meta.label,
+        enabled: true,
+        ...(meta.note ? { note: meta.note } : {}),
+      };
+    }),
+  );
   const [phase, setPhase] = useState<Phase>("setup");
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus>("checking");
   const [connectionState, setConnectionState] = useState<WsConnectionState>("connecting");
@@ -142,6 +164,30 @@ export default function RecordPage() {
         setServerHealth(status);
       }
     });
+
+    void fetch(`${getApiBaseUrl()}/api/languages`, {
+      signal: controller.signal,
+      cache: "no-store",
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          return null;
+        }
+        return LanguagesResponseSchema.safeParse(await res.json());
+      })
+      .then((parsed) => {
+        if (!controller.signal.aborted && parsed?.success) {
+          setSpokenOptions(parsed.data.spokenLanguages);
+          setLanguage((current) => {
+            const match = parsed.data.spokenLanguages.find((opt) => opt.code === current);
+            if (match?.enabled) {
+              return current;
+            }
+            return parsed.data.spokenLanguages.find((opt) => opt.enabled)?.code ?? "en";
+          });
+        }
+      })
+      .catch(() => {});
 
     return () => {
       controller.abort();
@@ -399,6 +445,7 @@ export default function RecordPage() {
           consent: true,
           source: apiSource,
           language,
+          notesLanguage,
           demo: isDemo,
         }),
       });
@@ -811,21 +858,78 @@ export default function RecordPage() {
             </div>
           </fieldset>
 
+          <fieldset className="mt-5">
+            <legend className="text-sm font-semibold text-slate-900">Spoken language mode</legend>
+            <div className="mt-2 grid gap-3 sm:grid-cols-3">
+              {spokenOptions.map((opt) => {
+                const disabled = !opt.enabled || isDemoMode;
+                const checked = language === opt.code;
+                return (
+                  <label
+                    key={opt.code}
+                    className={`flex flex-col gap-1 rounded-lg border-2 px-3.5 py-2.5 text-sm ${
+                      disabled
+                        ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-500"
+                        : checked
+                          ? "cursor-pointer border-slate-900 bg-slate-50 text-slate-900"
+                          : "cursor-pointer border-slate-200 bg-white text-slate-700"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 font-medium">
+                      <input
+                        type="radio"
+                        name="spoken-language"
+                        value={opt.code}
+                        disabled={disabled}
+                        checked={checked}
+                        onChange={() => setLanguage(opt.code)}
+                      />
+                      <span>{opt.label}</span>
+                    </span>
+                    {!opt.enabled && opt.reason && (
+                      <span className="pl-5 text-xs text-red-700">{opt.reason}</span>
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+            {(language === "hi" || language === "multi") && !isDemoMode && (
+              <p className="mt-2 text-xs text-slate-600">{SPOKEN_LANGUAGE_META[language].note}</p>
+            )}
+            {isDemoMode && (
+              <p className="mt-2 text-xs text-slate-600">
+                Demo mode uses the built-in simulated fixture and is labeled{" "}
+                <strong>Simulated</strong> regardless of spoken-language selection.
+              </p>
+            )}
+          </fieldset>
+
           <div className="mt-5">
-            <label htmlFor="language-select" className="block text-sm font-semibold text-slate-900">
-              Language
+            <label
+              htmlFor="notes-language-select"
+              className="block text-sm font-semibold text-slate-900"
+            >
+              Notes language (optional)
             </label>
             <select
-              id="language-select"
-              value={language}
-              onChange={(e) => setLanguage(e.target.value)}
+              id="notes-language-select"
+              value={notesLanguage}
+              onChange={(e) => setNotesLanguage(e.target.value as NotesLanguage)}
               className="mt-2 block w-full max-w-xs rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
             >
-              <option value="en">English (en)</option>
-              <option value="es">Spanish (es)</option>
-              <option value="fr">French (fr)</option>
-              <option value="hi">Hindi (hi)</option>
+              {NOTES_LANGUAGES.map((code) => (
+                <option key={code} value={code}>
+                  {NOTES_LANGUAGE_META[code].label}
+                </option>
+              ))}
             </select>
+            {!isPdfNotesLanguageSupported(notesLanguage) && (
+              <p className="mt-1.5 text-xs text-amber-800">
+                PDF export is unavailable for {formatNotesLanguageLabel(notesLanguage)} notes
+                (bundled fonts cover Latin and Devanagari scripts only). Markdown export and the web
+                view work normally.
+              </p>
+            )}
           </div>
 
           <div className="mt-6 rounded-lg border border-slate-200 bg-slate-50 p-4">

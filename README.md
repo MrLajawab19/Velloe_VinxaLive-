@@ -81,6 +81,8 @@ Before recording with real keys, smoke-check connectivity safely (prints `OK` or
 npm run check:providers
 # Also verify post-recording diarization (sends 2s silent in-memory WAV; reports HTTP status + mode only)
 npm run check:providers -- --refinement
+# Verify all 3 spoken language modes ("en", "hi", "multi") against streaming & pre-recorded STT
+npm run check:providers -- --languages
 ```
 
 To switch back to offline mock mode anytime, set `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` in `.env` and restart `npm run dev`.

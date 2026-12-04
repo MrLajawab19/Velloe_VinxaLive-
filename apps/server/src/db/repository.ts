@@ -17,6 +17,8 @@ import {
   type MeetingStatus,
   MeetingSourceSchema,
   MeetingStatusSchema,
+  type NotesLanguage,
+  NotesLanguageSchema,
   type SearchResultItem,
   type SearchSnippetPart,
   type SharedMeetingView,
@@ -45,6 +47,7 @@ interface RawMeetingRow {
   source: string;
   is_demo: number;
   language: string;
+  notes_language?: string;
   consent_at: string;
   started_at: string;
   ended_at: string | null;
@@ -100,6 +103,7 @@ export interface CreateMeetingInput {
   id?: string;
   source: MeetingSource;
   language: string;
+  notesLanguage?: NotesLanguage;
   title?: string;
   audioPath?: string | null;
   isDemo?: boolean;
@@ -123,6 +127,7 @@ export interface SetNotesInput {
   decisions: string[];
   actionItems: Array<{ text: string; owner?: string; due?: string }>;
   status?: MeetingStatus;
+  notesLanguage?: NotesLanguage;
 }
 
 export interface UpdateMeetingInput {
@@ -138,6 +143,7 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     source: MeetingSourceSchema.parse(row.source),
     isDemo: row.is_demo === 1,
     language: row.language,
+    notesLanguage: NotesLanguageSchema.catch("en").parse(row.notes_language ?? "en"),
     consentAt: row.consent_at,
     startedAt: row.started_at,
     endedAt: row.ended_at,
@@ -337,11 +343,11 @@ export function createMeetingRepository(
 ): MeetingRepository {
   const stmtInsertMeeting = db.prepare(`
     INSERT INTO meetings (
-      id, title, status, source, is_demo, language,
+      id, title, status, source, is_demo, language, notes_language,
       consent_at, started_at, ended_at, duration_ms,
       summary, share_token, audio_path, created_at
     ) VALUES (
-      @id, @title, @status, @source, @is_demo, @language,
+      @id, @title, @status, @source, @is_demo, @language, @notes_language,
       @consent_at, @started_at, NULL, NULL,
       NULL, NULL, @audio_path, @created_at
     )
@@ -395,7 +401,9 @@ export function createMeetingRepository(
   `);
 
   const stmtUpdateNotesFields = db.prepare(`
-    UPDATE meetings SET title = ?, summary = ?, status = ?, last_notes_error = NULL WHERE id = ?
+    UPDATE meetings
+    SET title = ?, summary = ?, status = ?, notes_language = COALESCE(?, notes_language), last_notes_error = NULL
+    WHERE id = ?
   `);
 
   const stmtRecordNotesFailure = db.prepare(`
@@ -703,6 +711,8 @@ export function createMeetingRepository(
       const title = input.title?.trim() || "Untitled meeting";
       const audioPath = input.audioPath ?? null;
 
+      const notesLanguage = NotesLanguageSchema.parse(input.notesLanguage ?? "en");
+
       stmtInsertMeeting.run({
         id,
         title,
@@ -710,6 +720,7 @@ export function createMeetingRepository(
         source,
         is_demo: input.isDemo ? 1 : 0,
         language: input.language,
+        notes_language: notesLanguage,
         consent_at: input.consentAt ?? now,
         started_at: input.startedAt ?? now,
         audio_path: audioPath,
@@ -973,7 +984,13 @@ export function createMeetingRepository(
           return null;
         }
 
-        stmtUpdateNotesFields.run(notes.title, notes.summary, status, meetingId);
+        stmtUpdateNotesFields.run(
+          notes.title,
+          notes.summary,
+          status,
+          notes.notesLanguage ?? null,
+          meetingId,
+        );
         stmtDeleteDecisions.run(meetingId);
         for (const text of notes.decisions) {
           stmtInsertDecision.run(crypto.randomUUID(), meetingId, text);
@@ -1093,6 +1110,7 @@ export function createMeetingRepository(
         source: detail.source,
         isDemo: detail.isDemo,
         language: detail.language,
+        notesLanguage: detail.notesLanguage,
         startedAt: detail.startedAt,
         endedAt: detail.endedAt,
         durationMs: detail.durationMs,

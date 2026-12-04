@@ -126,6 +126,190 @@ export function sanitizeSingleLineInput(raw: string): string {
 export const SpeakerRefinementStatusSchema = z.enum(["pending", "done", "skipped", "failed"]);
 export type SpeakerRefinementStatus = z.infer<typeof SpeakerRefinementStatusSchema>;
 
+export const SPOKEN_LANGUAGES = ["en", "hi", "multi"] as const;
+export const SpokenLanguageSchema = z.enum(SPOKEN_LANGUAGES);
+export type SpokenLanguage = z.infer<typeof SpokenLanguageSchema>;
+
+export interface SpokenLanguageMeta {
+  readonly code: SpokenLanguage;
+  readonly label: string;
+  readonly note?: string;
+  readonly deepgramLanguage: "en" | "hi" | "multi";
+}
+
+export const SPOKEN_LANGUAGE_META: Record<SpokenLanguage, SpokenLanguageMeta> = {
+  en: {
+    code: "en",
+    label: "English",
+    deepgramLanguage: "en",
+  },
+  hi: {
+    code: "hi",
+    label: "Hindi",
+    note: "Hindi words may appear in Devanagari script; lag can be higher than English-only.",
+    deepgramLanguage: "hi",
+  },
+  multi: {
+    code: "multi",
+    label: "Hindi + English (mixed)",
+    note: "Hindi words may appear in Devanagari script; lag can be higher than English-only.",
+    deepgramLanguage: "multi",
+  },
+};
+
+export interface MappedSpokenLanguageParams {
+  model: string;
+  language: string;
+}
+
+/**
+ * Pure single source of truth mapping a spoken-language mode to STT provider parameters
+ * for both streaming (/v1/listen WebSocket) and pre-recorded batch refinement.
+ */
+export function mapSpokenLanguageToProviderParams(
+  mode: SpokenLanguage,
+  provider: string,
+): MappedSpokenLanguageParams {
+  const parsedMode = SpokenLanguageSchema.parse(mode);
+  if (provider === "mock") {
+    return { model: "mock", language: parsedMode };
+  }
+  if (provider === "deepgram") {
+    return {
+      model: "nova-3",
+      language: SPOKEN_LANGUAGE_META[parsedMode].deepgramLanguage,
+    };
+  }
+  throw new Error(`Unsupported STT provider "${provider}" for spoken language mapping`);
+}
+
+export function formatSpokenLanguageLabel(code: string): string {
+  if (Object.prototype.hasOwnProperty.call(SPOKEN_LANGUAGE_META, code)) {
+    return SPOKEN_LANGUAGE_META[code as SpokenLanguage].label;
+  }
+  return code;
+}
+
+export const NOTES_LANGUAGES = [
+  "en",
+  "hi",
+  "hi-latn",
+  "es",
+  "fr",
+  "de",
+  "pt",
+  "ja",
+  "ko",
+  "ar",
+  "bn",
+  "ta",
+  "te",
+] as const;
+export const NotesLanguageSchema = z.enum(NOTES_LANGUAGES);
+export type NotesLanguage = z.infer<typeof NotesLanguageSchema>;
+
+export interface NotesLanguageMeta {
+  readonly code: NotesLanguage;
+  readonly label: string;
+  readonly promptDescription: string;
+  readonly pdfSupported: boolean;
+}
+
+export const NOTES_LANGUAGE_META: Record<NotesLanguage, NotesLanguageMeta> = {
+  en: {
+    code: "en",
+    label: "English",
+    promptDescription: "English",
+    pdfSupported: true,
+  },
+  hi: {
+    code: "hi",
+    label: "Hindi",
+    promptDescription: "Hindi (Devanagari script)",
+    pdfSupported: true,
+  },
+  "hi-latn": {
+    code: "hi-latn",
+    label: "Hinglish (Roman script)",
+    promptDescription: "Hindi written in Latin letters mixed naturally with English words",
+    pdfSupported: true,
+  },
+  es: {
+    code: "es",
+    label: "Spanish",
+    promptDescription: "Spanish",
+    pdfSupported: true,
+  },
+  fr: {
+    code: "fr",
+    label: "French",
+    promptDescription: "French",
+    pdfSupported: true,
+  },
+  de: {
+    code: "de",
+    label: "German",
+    promptDescription: "German",
+    pdfSupported: true,
+  },
+  pt: {
+    code: "pt",
+    label: "Portuguese",
+    promptDescription: "Portuguese",
+    pdfSupported: true,
+  },
+  ja: {
+    code: "ja",
+    label: "Japanese",
+    promptDescription: "Japanese",
+    pdfSupported: false,
+  },
+  ko: {
+    code: "ko",
+    label: "Korean",
+    promptDescription: "Korean",
+    pdfSupported: false,
+  },
+  ar: {
+    code: "ar",
+    label: "Arabic",
+    promptDescription: "Arabic",
+    pdfSupported: false,
+  },
+  bn: {
+    code: "bn",
+    label: "Bengali",
+    promptDescription: "Bengali",
+    pdfSupported: false,
+  },
+  ta: {
+    code: "ta",
+    label: "Tamil",
+    promptDescription: "Tamil",
+    pdfSupported: false,
+  },
+  te: {
+    code: "te",
+    label: "Telugu",
+    promptDescription: "Telugu",
+    pdfSupported: false,
+  },
+};
+
+export function formatNotesLanguageLabel(code: string): string {
+  if (Object.prototype.hasOwnProperty.call(NOTES_LANGUAGE_META, code)) {
+    return NOTES_LANGUAGE_META[code as NotesLanguage].label;
+  }
+  return code;
+}
+
+export function isPdfNotesLanguageSupported(code: string): boolean {
+  if (Object.prototype.hasOwnProperty.call(NOTES_LANGUAGE_META, code)) {
+    return NOTES_LANGUAGE_META[code as NotesLanguage].pdfSupported;
+  }
+  return true;
+}
+
 export const MeetingSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -133,6 +317,7 @@ export const MeetingSchema = z.object({
   source: MeetingSourceSchema,
   isDemo: z.boolean().default(false),
   language: z.string().min(1),
+  notesLanguage: NotesLanguageSchema.default("en"),
   consentAt: z.string().min(1),
   startedAt: z.string().min(1),
   endedAt: z.string().nullable(),
@@ -158,11 +343,19 @@ export const CreateMeetingBodySchema = z
   .object({
     consent: z.literal(true),
     source: MeetingSourceSchema,
-    language: z.string().trim().min(1).default("en"),
+    language: SpokenLanguageSchema.default("en"),
+    notesLanguage: NotesLanguageSchema.default("en"),
     demo: z.boolean().default(false),
   })
   .strict();
 export type CreateMeetingBody = z.infer<typeof CreateMeetingBodySchema>;
+
+export const RegenerateMeetingBodySchema = z
+  .object({
+    notesLanguage: NotesLanguageSchema.optional(),
+  })
+  .strict();
+export type RegenerateMeetingBody = z.infer<typeof RegenerateMeetingBodySchema>;
 
 export const CreateMeetingResponseSchema = z.object({
   id: z.string().min(1),
@@ -291,6 +484,27 @@ export const SearchResponseSchema = z.object({
 });
 export type SearchResponse = z.infer<typeof SearchResponseSchema>;
 
+export const SpokenLanguageCapabilitySchema = z.object({
+  code: SpokenLanguageSchema,
+  label: z.string(),
+  enabled: z.boolean(),
+  note: z.string().optional(),
+  reason: z.string().optional(),
+});
+export type SpokenLanguageCapability = z.infer<typeof SpokenLanguageCapabilitySchema>;
+
+export const LanguagesResponseSchema = z.object({
+  spokenLanguages: z.array(SpokenLanguageCapabilitySchema),
+  notesLanguages: z.array(
+    z.object({
+      code: NotesLanguageSchema,
+      label: z.string(),
+      pdfSupported: z.boolean(),
+    }),
+  ),
+});
+export type LanguagesResponse = z.infer<typeof LanguagesResponseSchema>;
+
 export const SharedMeetingViewSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -298,6 +512,7 @@ export const SharedMeetingViewSchema = z.object({
   source: MeetingSourceSchema,
   isDemo: z.boolean().default(false),
   language: z.string().min(1),
+  notesLanguage: NotesLanguageSchema.default("en"),
   startedAt: z.string().min(1),
   endedAt: z.string().nullable(),
   durationMs: z.number().nonnegative().nullable(),

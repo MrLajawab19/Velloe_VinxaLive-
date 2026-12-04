@@ -1,7 +1,7 @@
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
-import type { HealthResponse } from "@vinxa/shared";
+import type { HealthResponse, SpokenLanguage } from "@vinxa/shared";
 import type Database from "better-sqlite3";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest } from "fastify";
 import { openDatabase } from "./db/connection.js";
@@ -41,6 +41,7 @@ export interface BuildAppOptions {
   refinementMaxConcurrency?: number;
   maxRefinementSessionBytes?: number;
   maxRefinementTotalBytes?: number;
+  disabledSpokenLanguages?: Partial<Record<SpokenLanguage, string>>;
   sttBackoffMs?: readonly number[];
   sttMaxBufferBytes?: number;
   maxRecordingMs?: number;
@@ -203,6 +204,7 @@ export async function buildApp(
     notesManager,
     refinementManager,
     isStreamActive: (meetingId) => isStreamActive(meetingId),
+    disabledSpokenLanguages: options.disabledSpokenLanguages,
   });
   registerAskRoutes(app, repo, {
     getLlmProvider: () => resolveProviders({ isDemo: false }).llm(),

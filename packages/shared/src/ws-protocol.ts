@@ -1,8 +1,9 @@
 import { z } from "zod";
+import { SpokenLanguageSchema } from "./meeting.js";
 
 export const WsStartMessageSchema = z.object({
   type: z.literal("start"),
-  language: z.string().min(1),
+  language: SpokenLanguageSchema.default("en"),
 });
 
 export const WsHighlightMessageSchema = z.object({

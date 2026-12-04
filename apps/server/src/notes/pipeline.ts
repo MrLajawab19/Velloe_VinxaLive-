@@ -2,6 +2,7 @@ import {
   formatTranscriptLine,
   type Meeting,
   type MeetingSegment,
+  type NotesLanguage,
   type NotesOutput,
   NotesOutputSchema,
 } from "@vinxa/shared";
@@ -197,6 +198,7 @@ export interface GenerateNotesOptions {
   meetingId: string;
   segments: readonly MeetingSegment[];
   llm: LlmProvider;
+  notesLanguage?: NotesLanguage;
   attemptTimeoutMs?: number;
   chunkThresholdChars?: number;
   chunkTargetChars?: number;
@@ -312,11 +314,12 @@ export async function generateMeetingNotes(
   const mergeMaxActionItems = options.mergeMaxActionItems ?? MERGE_MAX_ACTION_ITEMS;
 
   const fullTranscript = formatTranscriptLines(options.segments);
+  const notesLanguage = options.notesLanguage ?? "en";
 
   let rawNotes: NotesOutput;
 
   if (fullTranscript.length <= chunkThresholdChars) {
-    const prompt = buildTranscriptPrompts(fullTranscript);
+    const prompt = buildTranscriptPrompts(fullTranscript, notesLanguage);
     rawNotes = await generateJsonWithRetry({
       meetingId: options.meetingId,
       stage: "single",
@@ -333,7 +336,7 @@ export async function generateMeetingNotes(
     let partials: NotesOutput[] = [];
 
     for (let i = 0; i < chunks.length; i += 1) {
-      const chunkPrompt = buildChunkPrompts(chunks[i]!, i, chunks.length);
+      const chunkPrompt = buildChunkPrompts(chunks[i]!, i, chunks.length, notesLanguage);
       const partial = await generateJsonWithRetry({
         meetingId: options.meetingId,
         stage: `chunk_${i + 1}`,
@@ -364,7 +367,7 @@ export async function generateMeetingNotes(
           nextPartials.push(group[0]!);
           continue;
         }
-        const groupPrompt = buildMergePrompts(group);
+        const groupPrompt = buildMergePrompts(group, notesLanguage);
         const mergedGroup = await generateJsonWithRetry({
           meetingId: options.meetingId,
           stage: `hierarchical_merge_${round}_${i}`,
@@ -384,7 +387,7 @@ export async function generateMeetingNotes(
     if (partials.length === 1) {
       rawNotes = partials[0]!;
     } else {
-      const mergePrompt = buildMergePrompts(partials);
+      const mergePrompt = buildMergePrompts(partials, notesLanguage);
       rawNotes = await generateJsonWithRetry({
         meetingId: options.meetingId,
         stage: "final_merge",
@@ -421,7 +424,11 @@ export interface NotesJobManagerOptions {
  */
 export class NotesJobManager {
   private readonly maxConcurrency: number;
-  private readonly pendingQueue: Array<{ meetingId: string; token: number }> = [];
+  private readonly pendingQueue: Array<{
+    meetingId: string;
+    token: number;
+    notesLanguage?: NotesLanguage;
+  }> = [];
   private readonly activeJobs = new Map<string, Promise<void>>();
   private readonly activeTokens = new Map<string, number>();
   private readonly activeAborts = new Map<string, AbortController>();
@@ -446,13 +453,13 @@ export class NotesJobManager {
   /**
    * Enqueues background notes generation for a meeting (at most one active/queued per meeting).
    */
-  enqueue(meetingId: string): boolean {
+  enqueue(meetingId: string, opts: { notesLanguage?: NotesLanguage } = {}): boolean {
     if (this.closing || !this.options.isDbOpen() || this.isRunning(meetingId)) {
       return false;
     }
     const token = this.nextToken++;
     this.activeTokens.set(meetingId, token);
-    this.pendingQueue.push({ meetingId, token });
+    this.pendingQueue.push({ meetingId, token, notesLanguage: opts.notesLanguage });
     this.drainQueue();
     return true;
   }
@@ -501,7 +508,7 @@ export class NotesJobManager {
       if (this.activeTokens.get(next.meetingId) !== next.token) {
         continue;
       }
-      const promise = this.runJob(next.meetingId, next.token).finally(() => {
+      const promise = this.runJob(next.meetingId, next.token, next.notesLanguage).finally(() => {
         this.activeJobs.delete(next.meetingId);
         this.activeAborts.delete(next.meetingId);
         this.drainQueue();
@@ -510,7 +517,11 @@ export class NotesJobManager {
     }
   }
 
-  private async runJob(meetingId: string, token: number): Promise<void> {
+  private async runJob(
+    meetingId: string,
+    token: number,
+    requestedNotesLanguage?: NotesLanguage,
+  ): Promise<void> {
     const isStale = () =>
       this.closing || !this.options.isDbOpen() || this.activeTokens.get(meetingId) !== token;
 
@@ -531,11 +542,13 @@ export class NotesJobManager {
         return;
       }
 
+      const targetNotesLanguage = requestedNotesLanguage ?? detail.notesLanguage;
       const llm = this.options.getLlmProvider(detail);
       const result = await generateMeetingNotes({
         meetingId,
         segments: detail.segments,
         llm,
+        notesLanguage: targetNotesLanguage,
         attemptTimeoutMs: this.options.attemptTimeoutMs,
         chunkThresholdChars: this.options.chunkThresholdChars,
         chunkTargetChars: this.options.chunkTargetChars,
@@ -558,6 +571,7 @@ export class NotesJobManager {
         decisions: result.notes.decisions,
         actionItems: result.notes.actionItems,
         status: "done",
+        notesLanguage: targetNotesLanguage,
       });
 
       this.options.logger?.info(
