@@ -2,6 +2,7 @@ import {
   ASK_MOCK_PASSAGES_MESSAGE,
   ASK_NOT_FOUND_MESSAGE,
   type AskResponse,
+  type AskRetrievalMode,
   type AskSource,
   formatTranscriptLine,
   formatTranscriptLineParts,
@@ -11,7 +12,8 @@ import {
   resolveSpeakerDisplayName,
 } from "@vinxa/shared";
 import { ZodError } from "zod";
-import type { MeetingRepository } from "../db/repository.js";
+import type { MeetingRepository, RagVectorHit } from "../db/repository.js";
+import type { EmbeddingProvider } from "../providers/embedding.js";
 import type { LlmProvider } from "../providers/llm.js";
 import {
   LlmAuthError,
@@ -20,6 +22,7 @@ import {
   LlmResponseError,
   LlmTransientError,
 } from "../providers/llm-http.js";
+import type { RagIndexManager } from "../rag/indexer.js";
 import { ASK_STOPWORDS, buildAskPrompts } from "./prompts.js";
 
 export { ASK_MOCK_PASSAGES_MESSAGE, ASK_NOT_FOUND_MESSAGE, ASK_STOPWORDS };
@@ -241,6 +244,7 @@ export class AskRateLimiter {
 export interface RetrieveAskPassagesResult {
   passages: AskSource[];
   meetingsCount: number;
+  retrievalMode?: AskRetrievalMode;
 }
 
 interface ScoredSegmentHit {
@@ -343,20 +347,20 @@ function buildMergedPassages(
  */
 export function retrieveAskPassages(
   repo: MeetingRepository,
-  options: { question: string; meetingId?: string },
+  options: { question: string; meetingId?: string; folderId?: string },
 ): RetrieveAskPassagesResult {
   const tokens = extractQuestionTokens(options.question);
   if (tokens.length === 0) {
-    return { passages: [], meetingsCount: 0 };
+    return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
   }
 
   if (options.meetingId !== undefined) {
     const meeting = repo.getMeeting(options.meetingId);
     if (!meeting || meeting.isDemo || meeting.status === "recording") {
-      return { passages: [], meetingsCount: 0 };
+      return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
     }
     if (meeting.segments.length === 0) {
-      return { passages: [], meetingsCount: 0 };
+      return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
     }
 
     const formatted = meeting.segments.map((seg) => ({
@@ -381,6 +385,7 @@ export function retrieveAskPassages(
           text: item.line,
         })),
         meetingsCount: 1,
+        retrievalMode: "full_transcript",
       };
     }
 
@@ -399,24 +404,31 @@ export function retrieveAskPassages(
     }
 
     if (hits.length === 0) {
-      return { passages: [], meetingsCount: 0 };
+      return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
     }
 
     hits.sort((a, b) => b.score - a.score || a.pos - b.pos);
     const topHits = hits.slice(0, ASK_TOP_HITS_LIMIT);
     const candidates = buildMergedPassages([{ meeting, rank: 0 }], topHits);
 
-    return capPassagesToSources(candidates);
+    return {
+      ...capPassagesToSources(candidates),
+      retrievalMode: "keyword_fts",
+    };
   }
 
   const ftsQuery = buildAskFtsQuery(tokens);
   if (!ftsQuery) {
-    return { passages: [], meetingsCount: 0 };
+    return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
   }
 
-  const candidateIds = repo.findAskCandidateMeetingIds(ftsQuery, ASK_CANDIDATE_MEETINGS_LIMIT);
+  const candidateIds = repo.findAskCandidateMeetingIds(
+    ftsQuery,
+    ASK_CANDIDATE_MEETINGS_LIMIT,
+    options.folderId,
+  );
   if (candidateIds.length === 0) {
-    return { passages: [], meetingsCount: 0 };
+    return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
   }
 
   const loadedMeetings: Array<{ meeting: MeetingDetail; rank: number }> = [];
@@ -439,14 +451,217 @@ export function retrieveAskPassages(
   });
 
   if (allHits.length === 0) {
-    return { passages: [], meetingsCount: 0 };
+    return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
   }
 
   allHits.sort((a, b) => b.score - a.score || a.meetingRank - b.meetingRank || a.pos - b.pos);
   const topHits = allHits.slice(0, ASK_TOP_HITS_LIMIT);
   const candidates = buildMergedPassages(loadedMeetings, topHits);
 
-  return capPassagesToSources(candidates);
+  return {
+    ...capPassagesToSources(candidates),
+    retrievalMode: "keyword_fts",
+  };
+}
+
+const HYBRID_RRF_K = 60;
+const HYBRID_VECTOR_TOP_K = 18;
+const MOCK_VECTOR_MIN_COSINE = 0.22;
+const REAL_VECTOR_MIN_COSINE = 0.28;
+
+function hasRelevantCosineMatch(hit: RagVectorHit, isMockEmbedding: boolean): boolean {
+  const similarity = 1 - hit.distance;
+  const minCosine = isMockEmbedding ? MOCK_VECTOR_MIN_COSINE : REAL_VECTOR_MIN_COSINE;
+  return similarity >= minCosine;
+}
+
+/**
+ * Hybrid RAG retrieval fusing sqlite-vec semantic cosine similarity with SQLite FTS5 keyword overlap via RRF.
+ */
+export async function retrieveHybridAskPassages(options: {
+  repo: MeetingRepository;
+  embeddingProvider?: EmbeddingProvider;
+  ragIndexManager?: RagIndexManager;
+  question: string;
+  meetingId?: string;
+  folderId?: string;
+  signal?: AbortSignal;
+}): Promise<RetrieveAskPassagesResult> {
+  // Single-meeting short-transcript fast path preserves whole-meeting summary/overview fidelity.
+  if (options.meetingId !== undefined) {
+    const meeting = options.repo.getMeeting(options.meetingId);
+    if (!meeting || meeting.isDemo || meeting.status === "recording") {
+      return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
+    }
+    if (meeting.segments.length === 0) {
+      return { passages: [], meetingsCount: 0, retrievalMode: "keyword_fts" };
+    }
+    const formatted = meeting.segments.map((seg) => ({
+      seg,
+      ...formatAskSegmentLine(seg, meeting.speakerNames),
+    }));
+    const fullTranscriptLength = formatted.reduce(
+      (acc, item, index) => acc + item.line.length + (index > 0 ? 1 : 0),
+      0,
+    );
+    if (fullTranscriptLength <= MAX_ASK_PASSAGE_CHARS) {
+      return {
+        passages: formatted.map((item, idx) => ({
+          sourceId: `S${idx + 1}`,
+          meetingId: meeting.id,
+          meetingTitle: meeting.title,
+          idx: item.seg.idx,
+          startMs: item.seg.startMs,
+          speaker: item.displaySpeaker,
+          text: item.line,
+        })),
+        meetingsCount: 1,
+        retrievalMode: "full_transcript",
+      };
+    }
+  }
+
+  const keywordResult = retrieveAskPassages(options.repo, {
+    question: options.question,
+    meetingId: options.meetingId,
+    folderId: options.folderId,
+  });
+
+  if (!options.embeddingProvider) {
+    return keywordResult;
+  }
+
+  let vecHits: RagVectorHit[] = [];
+  try {
+    if (options.ragIndexManager) {
+      await options.ragIndexManager.ensureScopeIndexed(
+        { meetingId: options.meetingId, folderId: options.folderId },
+        options.signal,
+      );
+    }
+
+    const queryVectors = await options.embeddingProvider.embed([options.question], options.signal);
+    const queryVec = queryVectors[0];
+    if (queryVec && queryVec.length > 0) {
+      vecHits = options.repo.searchRagVectors(queryVec, {
+        limit: HYBRID_VECTOR_TOP_K,
+        meetingId: options.meetingId,
+        folderId: options.folderId,
+      });
+    }
+  } catch (err) {
+    // Preserve FTS5 availability if local embedding service is temporarily offline while lexical hits exist.
+    if (keywordResult.passages.length > 0) {
+      return keywordResult;
+    }
+    throw err;
+  }
+
+  const tokens = extractQuestionTokens(options.question);
+  const isMockEmbedding = options.embeddingProvider.name === "mock";
+
+  interface FusedEntry {
+    meetingId: string;
+    meetingTitle: string;
+    startIdx: number;
+    endIdx: number;
+    startMs: number;
+    speaker: string;
+    text: string;
+    score: number;
+    fromVector: boolean;
+  }
+
+  const fused: FusedEntry[] = [];
+
+  vecHits.forEach((hit, rank) => {
+    const tokenScore =
+      tokens.length > 0 ? scoreSegmentOverlap(hit.content, hit.speaker, tokens) : 0;
+    if (tokenScore === 0 && !hasRelevantCosineMatch(hit, isMockEmbedding)) {
+      return;
+    }
+    fused.push({
+      meetingId: hit.meetingId,
+      meetingTitle: hit.meetingTitle,
+      startIdx: hit.startIdx,
+      endIdx: hit.endIdx,
+      startMs: hit.startMs,
+      speaker: hit.speaker,
+      text: hit.content,
+      score: 1 / (HYBRID_RRF_K + rank + 1),
+      fromVector: true,
+    });
+  });
+
+  keywordResult.passages.forEach((kw, rank) => {
+    const rrfKw = 1 / (HYBRID_RRF_K + rank + 1);
+    const existing = fused.find(
+      (entry) =>
+        entry.meetingId === kw.meetingId &&
+        kw.idx >= Math.max(0, entry.startIdx - 1) &&
+        kw.idx <= entry.endIdx + 1,
+    );
+    if (existing) {
+      existing.score += rrfKw;
+    } else {
+      fused.push({
+        meetingId: kw.meetingId,
+        meetingTitle: kw.meetingTitle,
+        startIdx: kw.idx,
+        endIdx: kw.idx,
+        startMs: kw.startMs,
+        speaker: kw.speaker,
+        text: kw.text,
+        score: rrfKw,
+        fromVector: false,
+      });
+    }
+  });
+
+  if (fused.length === 0) {
+    return {
+      passages: [],
+      meetingsCount: 0,
+      retrievalMode: "hybrid_vector",
+    };
+  }
+
+  fused.sort((a, b) => b.score - a.score || a.startMs - b.startMs);
+
+  const passages: AskSource[] = [];
+  const includedMeetingIds = new Set<string>();
+  let totalChars = 0;
+  let usedVector = false;
+
+  for (const item of fused) {
+    let text = item.text;
+    if (passages.length === 0 && text.length > MAX_ASK_PASSAGE_CHARS) {
+      text = text.slice(0, MAX_ASK_PASSAGE_CHARS);
+    } else if (totalChars + text.length > MAX_ASK_PASSAGE_CHARS) {
+      continue;
+    }
+
+    totalChars += text.length;
+    includedMeetingIds.add(item.meetingId);
+    if (item.fromVector) {
+      usedVector = true;
+    }
+    passages.push({
+      sourceId: `S${passages.length + 1}`,
+      meetingId: item.meetingId,
+      meetingTitle: item.meetingTitle,
+      idx: item.startIdx,
+      startMs: item.startMs,
+      speaker: item.speaker,
+      text,
+    });
+  }
+
+  return {
+    passages,
+    meetingsCount: includedMeetingIds.size,
+    retrievalMode: usedVector ? "hybrid_vector" : "keyword_fts",
+  };
 }
 
 function capPassagesToSources(candidates: readonly CandidatePassage[]): RetrieveAskPassagesResult {
@@ -504,26 +719,36 @@ export class AskTimeoutError extends Error {
 
 export interface AnswerAskResult {
   response: AskResponse;
+  retrievalMode?: AskRetrievalMode;
   meetingsCount: number;
   passagesCount: number;
   attempts: number;
 }
 
 /**
- * Executes keyword retrieval followed by grounded answering (or mock passages-only fallback).
+ * Executes hybrid vector + keyword retrieval followed by grounded answering (or mock passages-only fallback).
  */
 export async function answerAskQuestion(options: {
   repo: MeetingRepository;
   getLlmProvider: () => LlmProvider;
+  getEmbeddingProvider?: () => EmbeddingProvider;
+  ragIndexManager?: RagIndexManager;
   question: string;
   meetingId?: string;
+  folderId?: string;
   attemptTimeoutMs?: number;
 }): Promise<AnswerAskResult> {
   const llm = options.getLlmProvider();
   const isMock = llm.name === "mock";
-  const retrieval = retrieveAskPassages(options.repo, {
+  const embeddingProvider = options.getEmbeddingProvider?.();
+
+  const retrieval = await retrieveHybridAskPassages({
+    repo: options.repo,
+    embeddingProvider,
+    ragIndexManager: options.ragIndexManager,
     question: options.question,
     meetingId: options.meetingId,
+    folderId: options.folderId,
   });
 
   if (retrieval.passages.length === 0) {
@@ -534,6 +759,7 @@ export async function answerAskQuestion(options: {
         mode: isMock ? "passages_only" : "ai",
         sources: [],
       },
+      retrievalMode: retrieval.retrievalMode,
       meetingsCount: retrieval.meetingsCount,
       passagesCount: 0,
       attempts: 0,
@@ -548,6 +774,7 @@ export async function answerAskQuestion(options: {
         mode: "passages_only",
         sources: retrieval.passages.slice(0, ASK_MOCK_MAX_SOURCES),
       },
+      retrievalMode: retrieval.retrievalMode,
       meetingsCount: retrieval.meetingsCount,
       passagesCount: retrieval.passages.length,
       attempts: 0,
@@ -613,6 +840,7 @@ export async function answerAskQuestion(options: {
         mode: "ai",
         sources: [],
       },
+      retrievalMode: retrieval.retrievalMode,
       meetingsCount: retrieval.meetingsCount,
       passagesCount: retrieval.passages.length,
       attempts,
@@ -640,6 +868,7 @@ export async function answerAskQuestion(options: {
         mode: "ai",
         sources: [],
       },
+      retrievalMode: retrieval.retrievalMode,
       meetingsCount: retrieval.meetingsCount,
       passagesCount: retrieval.passages.length,
       attempts,
@@ -653,6 +882,7 @@ export async function answerAskQuestion(options: {
       mode: "ai",
       sources: citedSources,
     },
+    retrievalMode: retrieval.retrievalMode,
     meetingsCount: retrieval.meetingsCount,
     passagesCount: retrieval.passages.length,
     attempts,

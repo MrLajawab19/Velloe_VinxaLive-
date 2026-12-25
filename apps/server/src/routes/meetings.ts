@@ -3,8 +3,10 @@ import {
   type BotCapabilitiesResponse,
   buildMeetingMarkdown,
   CreateBotMeetingBodySchema,
+  CreateFolderBodySchema,
   CreateMeetingBodySchema,
   ExportTranscriptQuerySchema,
+  FolderIdParamsSchema,
   formatNotesLanguageLabel,
   hasCompleteEnglishTranslation,
   isBotMeetingUnfinished,
@@ -22,6 +24,7 @@ import {
   SPOKEN_LANGUAGES,
   type SpokenLanguage,
   type TranscriptExportMode,
+  UpdateFolderBodySchema,
   UpdateMeetingBodySchema,
 } from "@vinxa/shared";
 import type { FastifyInstance, FastifyReply } from "fastify";
@@ -33,10 +36,16 @@ import {
   BotValidationError,
 } from "../bot/manager.js";
 import { RecallApiError, scrubRecallSecrets } from "../bot/recall-bot.js";
-import { type MeetingRepository, MeetingValidationError } from "../db/repository.js";
+import {
+  FolderConflictError,
+  FolderNotFoundError,
+  type MeetingRepository,
+  MeetingValidationError,
+} from "../db/repository.js";
 import { generateMeetingPdfBuffer, PdfUnsupportedLanguageError } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
 import type { LlmProvider } from "../providers/llm.js";
+import type { RagIndexManager } from "../rag/indexer.js";
 import type { SpeakerRefinementManager } from "../stt/refinement.js";
 import type { TranslationJobManager } from "../translation/pipeline.js";
 
@@ -71,6 +80,7 @@ export function registerMeetingRoutes(
     notesManager: NotesJobManager;
     refinementManager?: SpeakerRefinementManager;
     translationManager?: TranslationJobManager;
+    ragIndexManager?: RagIndexManager;
     botManager?: BotLifecycleManager;
     getBotCapabilities?: () => BotCapabilitiesResponse;
     botNow?: () => number;
@@ -158,13 +168,92 @@ export function registerMeetingRoutes(
       );
     }
 
-    const meeting = repo.createMeeting({
-      source: parsed.data.source,
-      language: parsed.data.language,
-      notesLanguage: parsed.data.notesLanguage,
-      isDemo: parsed.data.demo,
+    try {
+      const meeting = repo.createMeeting({
+        source: parsed.data.source,
+        language: parsed.data.language,
+        notesLanguage: parsed.data.notesLanguage,
+        folderId: parsed.data.folderId ?? null,
+        isDemo: parsed.data.demo,
+      });
+      return reply.code(201).send({ id: meeting.id });
+    } catch (err) {
+      if (err instanceof FolderNotFoundError) {
+        return sendApiError(reply, 404, "not_found", err.message);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/folders", async () => {
+    return { folders: repo.listFolders() };
+  });
+
+  app.post("/api/folders", async (request, reply) => {
+    const parsed = CreateFolderBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    try {
+      const folder = repo.createFolder(parsed.data.name);
+      return reply.code(201).send(folder);
+    } catch (err) {
+      if (err instanceof FolderConflictError) {
+        return sendApiError(reply, 409, "folder_conflict", err.message);
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/folders/:id", async (request, reply) => {
+    const params = FolderIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+    const parsed = UpdateFolderBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    try {
+      const updated = repo.updateFolder(params.data.id, parsed.data.name);
+      if (!updated) {
+        return sendApiError(reply, 404, "not_found", "Folder not found");
+      }
+      return updated;
+    } catch (err) {
+      if (err instanceof FolderConflictError) {
+        return sendApiError(reply, 409, "folder_conflict", err.message);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/folders/:id", async (request, reply) => {
+    const params = FolderIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const deleted = repo.deleteFolder(params.data.id);
+    if (!deleted) {
+      return sendApiError(reply, 404, "not_found", "Folder not found");
+    }
+
+    return reply.code(204).send();
+  });
+
+  app.post("/api/rag/reindex", async (request, reply) => {
+    if (!options.ragIndexManager) {
+      return sendApiError(reply, 503, "rag_unavailable", "RAG indexer is not configured");
+    }
+    const body = (request.body ?? {}) as { meetingId?: string; folderId?: string };
+    const indexedCount = await options.ragIndexManager.ensureScopeIndexed({
+      meetingId: typeof body.meetingId === "string" ? body.meetingId : undefined,
+      folderId: typeof body.folderId === "string" ? body.folderId : undefined,
     });
-    return reply.code(201).send({ id: meeting.id });
+    return { indexedCount };
   });
 
   app.post("/api/meetings/bot", async (request, reply) => {
@@ -207,10 +296,14 @@ export function registerMeetingRoutes(
         meetingUrl: parsed.data.meetingUrl,
         language: parsed.data.language,
         notesLanguage: parsed.data.notesLanguage,
+        folderId: parsed.data.folderId ?? null,
         demo: parsed.data.demo,
       });
       return reply.code(201).send(result);
     } catch (err) {
+      if (err instanceof FolderNotFoundError) {
+        return sendApiError(reply, 404, "not_found", err.message);
+      }
       if (err instanceof BotLimitReachedError) {
         return sendApiError(reply, 409, "bot_limit_reached", err.message);
       }
@@ -354,8 +447,16 @@ export function registerMeetingRoutes(
     });
   });
 
-  app.get("/api/meetings", async () => {
-    const meetings = repo.listMeetings();
+  app.get("/api/meetings", async (request, reply) => {
+    const query = request.query as { folderId?: unknown } | undefined;
+    const rawFolderId =
+      typeof query?.folderId === "string" && query.folderId.trim().length > 0
+        ? query.folderId.trim()
+        : undefined;
+    if (rawFolderId !== undefined && rawFolderId !== "unfiled" && !repo.getFolder(rawFolderId)) {
+      return sendApiError(reply, 404, "not_found", "Folder not found");
+    }
+    const meetings = repo.listMeetings(rawFolderId);
     return { meetings };
   });
 
@@ -390,8 +491,15 @@ export function registerMeetingRoutes(
         return sendApiError(reply, 404, "not_found", "Meeting not found");
       }
 
+      if (body.data.title !== undefined || body.data.speakerNames !== undefined) {
+        options.ragIndexManager?.enqueue(params.data.id);
+      }
+
       return updated;
     } catch (err) {
+      if (err instanceof FolderNotFoundError) {
+        return sendApiError(reply, 404, "not_found", err.message);
+      }
       if (err instanceof MeetingValidationError) {
         return sendApiError(reply, 400, "validation_error", err.message);
       }
@@ -771,6 +879,7 @@ export function registerMeetingRoutes(
     options.refinementManager?.cancel(meetingId);
     options.notesManager.cancel(meetingId);
     options.translationManager?.cancel(meetingId);
+    options.ragIndexManager?.cancel(meetingId);
     await options.botManager?.cancelAndCleanupForDelete(meetingId);
 
     const deleted = await repo.hardDeleteMeeting(meetingId);

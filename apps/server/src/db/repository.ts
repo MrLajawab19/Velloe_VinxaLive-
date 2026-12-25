@@ -17,6 +17,7 @@ import {
   type ChatMessage,
   ChatRoleSchema,
   type DecisionRecord,
+  type Folder,
   formatTranscriptLine,
   type Meeting,
   type MeetingDetail,
@@ -51,6 +52,20 @@ export class MeetingValidationError extends Error {
   }
 }
 
+export class FolderConflictError extends Error {
+  constructor(message = "A folder with this name already exists") {
+    super(message);
+    this.name = "FolderConflictError";
+  }
+}
+
+export class FolderNotFoundError extends Error {
+  constructor(message = "Folder not found") {
+    super(message);
+    this.name = "FolderNotFoundError";
+  }
+}
+
 interface RawMeetingRow {
   id: string;
   title: string;
@@ -59,6 +74,8 @@ interface RawMeetingRow {
   is_demo: number;
   language: string;
   notes_language?: string;
+  folder_id?: string | null;
+  folder_name?: string | null;
   consent_at: string;
   started_at: string;
   ended_at: string | null;
@@ -130,6 +147,13 @@ interface RawSearchRow {
   rawSnippet: string;
 }
 
+interface RawFolderRow {
+  id: string;
+  name: string;
+  created_at: string;
+  meeting_count?: number;
+}
+
 export type SearchHit = SearchResultItem;
 
 export interface CreateMeetingInput {
@@ -137,6 +161,7 @@ export interface CreateMeetingInput {
   source: MeetingSource;
   language: string;
   notesLanguage?: NotesLanguage;
+  folderId?: string | null;
   title?: string;
   audioPath?: string | null;
   isDemo?: boolean;
@@ -167,6 +192,7 @@ export interface SetNotesInput {
 
 export interface UpdateMeetingInput {
   title?: string;
+  folderId?: string | null;
   speakerNames?: Record<string, string | null>;
 }
 
@@ -179,6 +205,8 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     isDemo: row.is_demo === 1,
     language: row.language,
     notesLanguage: NotesLanguageSchema.catch("en").parse(row.notes_language ?? "en"),
+    folderId: row.folder_id ?? null,
+    folderName: row.folder_name ?? null,
     consentAt: row.consent_at,
     startedAt: row.started_at,
     endedAt: row.ended_at,
@@ -427,6 +455,7 @@ export interface ReserveBotMeetingInput {
   id?: string;
   language: string;
   notesLanguage?: NotesLanguage;
+  folderId?: string | null;
   isDemo?: boolean;
   botProvider: BotProvider;
   botRealtimeMode: boolean;
@@ -508,6 +537,7 @@ export interface InternalBotMeetingInfo {
 
 export interface SaveChatPairInput {
   meetingId: string | null;
+  folderId?: string | null;
   question: string;
   assistantContent: string;
   mode: AskMode;
@@ -516,11 +546,47 @@ export interface SaveChatPairInput {
   createdAt?: string;
 }
 
+export type ChatScope = string | { meetingId?: string; folderId?: string };
+
+export interface RagChunkWriteInput {
+  chunkIndex: number;
+  startIdx: number;
+  endIdx: number;
+  startMs: number;
+  speaker: string;
+  content: string;
+  embedding: Float32Array;
+}
+
+export interface RagVectorMeta {
+  provider: string;
+  model: string;
+  dimensions: number;
+}
+
+export interface RagVectorHit {
+  chunkRowid: number;
+  meetingId: string;
+  meetingTitle: string;
+  chunkIndex: number;
+  startIdx: number;
+  endIdx: number;
+  startMs: number;
+  speaker: string;
+  content: string;
+  distance: number;
+}
+
 export interface MeetingRepository {
   createMeeting(input: CreateMeetingInput): Meeting;
   getMeeting(id: string): MeetingDetail | null;
-  listMeetings(): Meeting[];
+  listMeetings(folderId?: string): Meeting[];
   updateMeeting(id: string, patch: UpdateMeetingInput): MeetingDetail | null;
+  createFolder(name: string): Folder;
+  listFolders(): Folder[];
+  getFolder(id: string): Folder | null;
+  updateFolder(id: string, name: string): Folder | null;
+  deleteFolder(id: string): boolean;
   insertSegment(input: InsertSegmentInput): MeetingSegment;
   setStatus(meetingId: string, status: MeetingStatus): boolean;
   finalizeMeeting(meetingId: string, input: FinalizeMeetingInput): boolean;
@@ -540,13 +606,31 @@ export interface MeetingRepository {
   recordNotesFailure(meetingId: string, errorClass: string): MeetingDetail | null;
   indexMeeting(meetingId: string): void;
   searchMeetings(rawQuery: string, limit?: number): SearchResultItem[];
-  findAskCandidateMeetingIds(ftsQuery: string, limit?: number): string[];
+  findAskCandidateMeetingIds(ftsQuery: string, limit?: number, folderId?: string): string[];
+  listAskEligibleMeetingIds(folderId?: string): string[];
+  getRagVectorMeta(): RagVectorMeta | null;
+  ensureRagVectorIndex(dimensions: number, provider: string, model: string): void;
+  hasCurrentRagIndex(meetingId: string, provider: string, model: string): boolean;
+  listMeetingsNeedingRagIndex(
+    provider: string,
+    model: string,
+    scope?: { meetingId?: string; folderId?: string },
+  ): string[];
+  upsertMeetingRagChunks(
+    meetingId: string,
+    meta: RagVectorMeta,
+    chunks: readonly RagChunkWriteInput[],
+  ): boolean;
+  searchRagVectors(
+    queryEmbedding: Float32Array,
+    options: { limit: number; meetingId?: string; folderId?: string },
+  ): RagVectorHit[];
   createShareToken(meetingId: string): string | null;
   revokeShareToken(meetingId: string): boolean;
   getMeetingByShareToken(token: string): SharedMeetingView | null;
   saveChatPair(input: SaveChatPairInput): boolean;
-  listChatHistory(meetingId?: string): ChatMessage[] | null;
-  clearChatHistory(meetingId?: string): boolean | null;
+  listChatHistory(scope?: ChatScope): ChatMessage[] | null;
+  clearChatHistory(scope?: ChatScope): boolean | null;
   hardDeleteMeeting(meetingId: string): Promise<boolean>;
   countActiveRealBots(): number;
   reserveBotMeeting(input: ReserveBotMeetingInput): ReserveBotMeetingResult;
@@ -573,22 +657,85 @@ export function createMeetingRepository(
 ): MeetingRepository {
   const stmtInsertMeeting = db.prepare(`
     INSERT INTO meetings (
-      id, title, status, source, is_demo, language, notes_language,
+      id, title, status, source, is_demo, language, notes_language, folder_id,
       consent_at, started_at, ended_at, duration_ms,
       summary, share_token, audio_path, created_at
     ) VALUES (
-      @id, @title, @status, @source, @is_demo, @language, @notes_language,
+      @id, @title, @status, @source, @is_demo, @language, @notes_language, @folder_id,
       @consent_at, @started_at, NULL, NULL,
       NULL, NULL, @audio_path, @created_at
     )
   `);
 
   const stmtGetMeetingById = db.prepare(`
-    SELECT * FROM meetings WHERE id = ?
+    SELECT m.*, f.name AS folder_name
+    FROM meetings m
+    LEFT JOIN folders f ON f.id = m.folder_id
+    WHERE m.id = ?
   `);
 
   const stmtListMeetings = db.prepare(`
-    SELECT * FROM meetings ORDER BY created_at DESC, rowid DESC
+    SELECT m.*, f.name AS folder_name
+    FROM meetings m
+    LEFT JOIN folders f ON f.id = m.folder_id
+    ORDER BY m.created_at DESC, m.rowid DESC
+  `);
+
+  const stmtListMeetingsByFolder = db.prepare(`
+    SELECT m.*, f.name AS folder_name
+    FROM meetings m
+    LEFT JOIN folders f ON f.id = m.folder_id
+    WHERE m.folder_id = ?
+    ORDER BY m.created_at DESC, m.rowid DESC
+  `);
+
+  const stmtListUnfiledMeetings = db.prepare(`
+    SELECT m.*, NULL AS folder_name
+    FROM meetings m
+    WHERE m.folder_id IS NULL
+    ORDER BY m.created_at DESC, m.rowid DESC
+  `);
+
+  const stmtInsertFolder = db.prepare(`
+    INSERT INTO folders (id, name, created_at) VALUES (?, ?, ?)
+  `);
+
+  const stmtGetFolderById = db.prepare(`
+    SELECT
+      f.id,
+      f.name,
+      f.created_at,
+      (SELECT COUNT(*) FROM meetings m WHERE m.folder_id = f.id) AS meeting_count
+    FROM folders f
+    WHERE f.id = ?
+  `);
+
+  const stmtGetFolderByName = db.prepare(`
+    SELECT id, name, created_at FROM folders WHERE name = ? COLLATE NOCASE
+  `);
+
+  const stmtListFolders = db.prepare(`
+    SELECT
+      f.id,
+      f.name,
+      f.created_at,
+      COUNT(m.id) AS meeting_count
+    FROM folders f
+    LEFT JOIN meetings m ON m.folder_id = f.id
+    GROUP BY f.id
+    ORDER BY f.name COLLATE NOCASE ASC, f.created_at ASC
+  `);
+
+  const stmtUpdateFolderName = db.prepare(`
+    UPDATE folders SET name = ? WHERE id = ?
+  `);
+
+  const stmtDeleteFolder = db.prepare(`
+    DELETE FROM folders WHERE id = ?
+  `);
+
+  const stmtUpdateMeetingFolder = db.prepare(`
+    UPDATE meetings SET folder_id = ? WHERE id = ?
   `);
 
   const stmtGetSegments = db.prepare(`
@@ -655,13 +802,13 @@ export function createMeetingRepository(
 
   const stmtInsertBotMeeting = db.prepare(`
     INSERT INTO meetings (
-      id, title, status, source, is_demo, language, notes_language,
+      id, title, status, source, is_demo, language, notes_language, folder_id,
       consent_at, started_at, ended_at, duration_ms,
       summary, share_token, audio_path, created_at,
       speaker_refinement, bot_provider, bot_id, bot_status,
       bot_error_code, bot_transcript_status, bot_media_deletion_status, bot_realtime_mode
     ) VALUES (
-      @id, @title, @status, 'google_meet_bot', @is_demo, @language, @notes_language,
+      @id, @title, @status, 'google_meet_bot', @is_demo, @language, @notes_language, @folder_id,
       @consent_at, @started_at, NULL, NULL,
       NULL, NULL, NULL, @created_at,
       'skipped', @bot_provider, NULL, 'queued',
@@ -828,6 +975,74 @@ export function createMeetingRepository(
     LIMIT ?
   `);
 
+  const stmtFindAskCandidateIdsInFolder = db.prepare(`
+    SELECT s.meeting_id AS meetingId
+    FROM search_idx s
+    JOIN meetings m ON m.id = s.meeting_id
+    WHERE search_idx MATCH ?
+      AND m.folder_id = ?
+      AND m.is_demo = 0
+      AND m.status != 'recording'
+      AND NOT (m.source = 'google_meet_bot' AND (m.bot_status IS NULL OR m.bot_status NOT IN ('done', 'failed')))
+    ORDER BY bm25(search_idx, 0.0, 10.0, 4.0, 1.0, 3.0, 3.0) ASC, m.created_at DESC
+    LIMIT ?
+  `);
+
+  const stmtListEligibleAskMeetingsAll = db.prepare(`
+    SELECT id FROM meetings
+    WHERE is_demo = 0
+      AND status != 'recording'
+      AND NOT (source = 'google_meet_bot' AND (bot_status IS NULL OR bot_status NOT IN ('done', 'failed')))
+    ORDER BY created_at DESC, rowid DESC
+  `);
+
+  const stmtListEligibleAskMeetingsInFolder = db.prepare(`
+    SELECT id FROM meetings
+    WHERE folder_id = ?
+      AND is_demo = 0
+      AND status != 'recording'
+      AND NOT (source = 'google_meet_bot' AND (bot_status IS NULL OR bot_status NOT IN ('done', 'failed')))
+    ORDER BY created_at DESC, rowid DESC
+  `);
+
+  const stmtGetRagVecMeta = db.prepare(`
+    SELECT provider, model, dimensions FROM rag_vec_meta WHERE id = 1
+  `);
+
+  const stmtUpsertRagVecMeta = db.prepare(`
+    INSERT INTO rag_vec_meta (id, provider, model, dimensions)
+    VALUES (1, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      provider = excluded.provider,
+      model = excluded.model,
+      dimensions = excluded.dimensions
+  `);
+
+  const stmtCheckRagVecTableExists = db.prepare(`
+    SELECT 1 AS ok FROM sqlite_master WHERE type IN ('table', 'virtual') AND name = 'rag_vec_idx' LIMIT 1
+  `);
+
+  const stmtCountCurrentRagChunksForMeeting = db.prepare(`
+    SELECT COUNT(*) AS cnt
+    FROM rag_chunks
+    WHERE meeting_id = ? AND embedding_provider = ? AND embedding_model = ?
+  `);
+
+  const stmtInsertRagChunk = db.prepare(`
+    INSERT INTO rag_chunks (
+      meeting_id, chunk_index, start_idx, end_idx, start_ms, speaker, content,
+      embedding_provider, embedding_model, embedding_dim, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const stmtDeleteRagChunksByMeeting = db.prepare(`
+    DELETE FROM rag_chunks WHERE meeting_id = ?
+  `);
+
+  const stmtClearAllRagChunks = db.prepare(`
+    DELETE FROM rag_chunks
+  `);
+
   const stmtGetShareToken = db.prepare(`
     SELECT share_token FROM meetings WHERE id = ?
   `);
@@ -858,9 +1073,9 @@ export function createMeetingRepository(
 
   const stmtInsertChatMessage = db.prepare(`
     INSERT INTO chat_messages (
-      id, pair_id, meeting_id, role, content, mode, found, created_at
+      id, pair_id, meeting_id, folder_id, role, content, mode, found, created_at
     ) VALUES (
-      @id, @pair_id, @meeting_id, @role, @content, @mode, @found, @created_at
+      @id, @pair_id, @meeting_id, @folder_id, @role, @content, @mode, @found, @created_at
     )
   `);
 
@@ -873,8 +1088,12 @@ export function createMeetingRepository(
     SELECT COUNT(*) AS cnt FROM chat_messages WHERE meeting_id = ?
   `);
 
+  const stmtCountFolderChatMessages = db.prepare(`
+    SELECT COUNT(*) AS cnt FROM chat_messages WHERE folder_id = ? AND meeting_id IS NULL
+  `);
+
   const stmtCountGlobalChatMessages = db.prepare(`
-    SELECT COUNT(*) AS cnt FROM chat_messages WHERE meeting_id IS NULL
+    SELECT COUNT(*) AS cnt FROM chat_messages WHERE meeting_id IS NULL AND folder_id IS NULL
   `);
 
   const stmtOldestMeetingPairIds = db.prepare(`
@@ -886,10 +1105,19 @@ export function createMeetingRepository(
     LIMIT ?
   `);
 
+  const stmtOldestFolderPairIds = db.prepare(`
+    SELECT pair_id
+    FROM chat_messages
+    WHERE folder_id = ? AND meeting_id IS NULL
+    GROUP BY pair_id
+    ORDER BY MIN(created_at) ASC, MIN(rowid) ASC
+    LIMIT ?
+  `);
+
   const stmtOldestGlobalPairIds = db.prepare(`
     SELECT pair_id
     FROM chat_messages
-    WHERE meeting_id IS NULL
+    WHERE meeting_id IS NULL AND folder_id IS NULL
     GROUP BY pair_id
     ORDER BY MIN(created_at) ASC, MIN(rowid) ASC
     LIMIT ?
@@ -913,13 +1141,17 @@ export function createMeetingRepository(
     DELETE FROM chat_messages WHERE meeting_id = ?
   `);
 
+  const stmtDeleteFolderChatThread = db.prepare(`
+    DELETE FROM chat_messages WHERE folder_id = ? AND meeting_id IS NULL
+  `);
+
   const stmtDeleteGlobalChatThread = db.prepare(`
-    DELETE FROM chat_messages WHERE meeting_id IS NULL
+    DELETE FROM chat_messages WHERE meeting_id IS NULL AND folder_id IS NULL
   `);
 
   const stmtGetMeetingChatJoined = db.prepare(`
     WITH recent AS (
-      SELECT id, pair_id, meeting_id, role, content, mode, found, created_at, rowid AS sort_rowid
+      SELECT id, pair_id, meeting_id, folder_id, role, content, mode, found, created_at, rowid AS sort_rowid
       FROM chat_messages
       WHERE meeting_id = ?
       ORDER BY created_at DESC, rowid DESC
@@ -929,6 +1161,43 @@ export function createMeetingRepository(
       r.id AS msg_id,
       r.pair_id AS pair_id,
       r.meeting_id AS thread_meeting_id,
+      r.folder_id AS thread_folder_id,
+      r.role AS role,
+      r.content AS content,
+      r.mode AS mode,
+      r.found AS found,
+      r.created_at AS created_at,
+      r.sort_rowid AS sort_rowid,
+      src.rowid AS src_rowid,
+      src.source_id AS source_id,
+      src.meeting_id AS src_meeting_id,
+      src.idx AS src_idx,
+      sm.title AS src_meeting_title,
+      seg.start_ms AS src_start_ms,
+      COALESCE(sn.display_name, seg.speaker) AS src_display_speaker,
+      seg.text AS src_seg_text,
+      seg.text_en AS src_seg_text_en
+    FROM recent r
+    LEFT JOIN chat_message_sources src ON src.message_id = r.id
+    LEFT JOIN meetings sm ON sm.id = src.meeting_id AND sm.is_demo = 0
+    LEFT JOIN segments seg ON seg.meeting_id = sm.id AND seg.idx = src.idx
+    LEFT JOIN speaker_names sn ON sn.meeting_id = sm.id AND sn.speaker = seg.speaker
+    ORDER BY r.created_at ASC, r.sort_rowid ASC, src.rowid ASC
+  `);
+
+  const stmtGetFolderChatJoined = db.prepare(`
+    WITH recent AS (
+      SELECT id, pair_id, meeting_id, folder_id, role, content, mode, found, created_at, rowid AS sort_rowid
+      FROM chat_messages
+      WHERE folder_id = ? AND meeting_id IS NULL
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 100
+    )
+    SELECT
+      r.id AS msg_id,
+      r.pair_id AS pair_id,
+      r.meeting_id AS thread_meeting_id,
+      r.folder_id AS thread_folder_id,
       r.role AS role,
       r.content AS content,
       r.mode AS mode,
@@ -954,9 +1223,9 @@ export function createMeetingRepository(
 
   const stmtGetGlobalChatJoined = db.prepare(`
     WITH recent AS (
-      SELECT id, pair_id, meeting_id, role, content, mode, found, created_at, rowid AS sort_rowid
+      SELECT id, pair_id, meeting_id, folder_id, role, content, mode, found, created_at, rowid AS sort_rowid
       FROM chat_messages
-      WHERE meeting_id IS NULL
+      WHERE meeting_id IS NULL AND folder_id IS NULL
       ORDER BY created_at DESC, rowid DESC
       LIMIT 100
     )
@@ -964,6 +1233,7 @@ export function createMeetingRepository(
       r.id AS msg_id,
       r.pair_id AS pair_id,
       r.meeting_id AS thread_meeting_id,
+      r.folder_id AS thread_folder_id,
       r.role AS role,
       r.content AS content,
       r.mode AS mode,
@@ -1209,6 +1479,10 @@ export function createMeetingRepository(
       const source = MeetingSourceSchema.parse(input.source);
       const title = input.title?.trim() || "Untitled meeting";
       const audioPath = input.audioPath ?? null;
+      const folderId = input.folderId ?? null;
+      if (folderId !== null && !stmtGetFolderById.get(folderId)) {
+        throw new FolderNotFoundError();
+      }
 
       const notesLanguage = NotesLanguageSchema.parse(input.notesLanguage ?? "en");
 
@@ -1220,6 +1494,7 @@ export function createMeetingRepository(
         is_demo: input.isDemo ? 1 : 0,
         language: input.language,
         notes_language: notesLanguage,
+        folder_id: folderId,
         consent_at: input.consentAt ?? now,
         started_at: input.startedAt ?? now,
         audio_path: audioPath,
@@ -1235,9 +1510,77 @@ export function createMeetingRepository(
       return row ? loadMeetingDetail(row) : null;
     },
 
-    listMeetings(): Meeting[] {
-      const rows = stmtListMeetings.all() as RawMeetingRow[];
+    listMeetings(folderId?: string): Meeting[] {
+      let rows: RawMeetingRow[];
+      if (folderId === "unfiled") {
+        rows = stmtListUnfiledMeetings.all() as RawMeetingRow[];
+      } else if (folderId !== undefined) {
+        rows = stmtListMeetingsByFolder.all(folderId) as RawMeetingRow[];
+      } else {
+        rows = stmtListMeetings.all() as RawMeetingRow[];
+      }
       return rows.map(mapMeetingRow);
+    },
+
+    createFolder(name: string): Folder {
+      const conflict = stmtGetFolderByName.get(name) as RawFolderRow | undefined;
+      if (conflict) {
+        throw new FolderConflictError();
+      }
+      const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+      stmtInsertFolder.run(id, name, createdAt);
+      return { id, name, createdAt, meetingCount: 0 };
+    },
+
+    listFolders(): Folder[] {
+      const rows = stmtListFolders.all() as RawFolderRow[];
+      return rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        createdAt: row.created_at,
+        meetingCount: Number(row.meeting_count ?? 0),
+      }));
+    },
+
+    getFolder(id: string): Folder | null {
+      const row = stmtGetFolderById.get(id) as RawFolderRow | undefined;
+      if (!row) {
+        return null;
+      }
+      return {
+        id: row.id,
+        name: row.name,
+        createdAt: row.created_at,
+        meetingCount: Number(row.meeting_count ?? 0),
+      };
+    },
+
+    updateFolder(id: string, name: string): Folder | null {
+      const tx = db.transaction((): Folder | null => {
+        const existing = stmtGetFolderById.get(id) as RawFolderRow | undefined;
+        if (!existing) {
+          return null;
+        }
+        const dup = stmtGetFolderByName.get(name) as RawFolderRow | undefined;
+        if (dup && dup.id !== id) {
+          throw new FolderConflictError();
+        }
+        stmtUpdateFolderName.run(name, id);
+        const updated = stmtGetFolderById.get(id) as RawFolderRow;
+        return {
+          id: updated.id,
+          name: updated.name,
+          createdAt: updated.created_at,
+          meetingCount: Number(updated.meeting_count ?? 0),
+        };
+      });
+      return tx();
+    },
+
+    deleteFolder(id: string): boolean {
+      const info = stmtDeleteFolder.run(id);
+      return info.changes > 0;
     },
 
     updateMeeting(id: string, patch: UpdateMeetingInput): MeetingDetail | null {
@@ -1310,6 +1653,13 @@ export function createMeetingRepository(
               stmtUpsertSpeakerName.run(id, speaker, nextValue);
             }
           }
+        }
+
+        if (patch.folderId !== undefined) {
+          if (patch.folderId !== null && !stmtGetFolderById.get(patch.folderId)) {
+            throw new FolderNotFoundError();
+          }
+          stmtUpdateMeetingFolder.run(patch.folderId, id);
         }
 
         if (patch.title !== undefined) {
@@ -1671,16 +2021,240 @@ export function createMeetingRepository(
       }));
     },
 
-    findAskCandidateMeetingIds(ftsQuery: string, limit = 5): string[] {
+    findAskCandidateMeetingIds(ftsQuery: string, limit = 5, folderId?: string): string[] {
       const trimmed = ftsQuery.trim();
       if (!trimmed) {
         return [];
       }
       const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)));
-      const rows = stmtFindAskCandidateIds.all(trimmed, safeLimit) as Array<{
+      const rows = (
+        folderId !== undefined
+          ? stmtFindAskCandidateIdsInFolder.all(trimmed, folderId, safeLimit)
+          : stmtFindAskCandidateIds.all(trimmed, safeLimit)
+      ) as Array<{
         meetingId: string;
       }>;
       return rows.map((r) => r.meetingId);
+    },
+
+    listAskEligibleMeetingIds(folderId?: string): string[] {
+      const rows = (
+        folderId !== undefined
+          ? stmtListEligibleAskMeetingsInFolder.all(folderId)
+          : stmtListEligibleAskMeetingsAll.all()
+      ) as Array<{ id: string }>;
+      return rows.map((r) => r.id);
+    },
+
+    getRagVectorMeta(): RagVectorMeta | null {
+      const row = stmtGetRagVecMeta.get() as
+        { provider: string; model: string; dimensions: number } | undefined;
+      return row ? { provider: row.provider, model: row.model, dimensions: row.dimensions } : null;
+    },
+
+    ensureRagVectorIndex(dimensions: number, provider: string, model: string): void {
+      const safeDim = Math.max(1, Math.floor(dimensions));
+      const tx = db.transaction(() => {
+        const exists = Boolean(stmtCheckRagVecTableExists.get());
+        const meta = stmtGetRagVecMeta.get() as
+          { provider: string; model: string; dimensions: number } | undefined;
+
+        if (!exists || !meta || meta.dimensions !== safeDim) {
+          db.exec("DROP TABLE IF EXISTS rag_vec_idx");
+          stmtClearAllRagChunks.run();
+          db.exec(
+            `CREATE VIRTUAL TABLE rag_vec_idx USING vec0(embedding float[${safeDim}] distance_metric=cosine)`,
+          );
+          stmtUpsertRagVecMeta.run(provider, model, safeDim);
+        } else if (meta.provider !== provider || meta.model !== model) {
+          stmtUpsertRagVecMeta.run(provider, model, safeDim);
+        }
+      });
+      tx();
+    },
+
+    hasCurrentRagIndex(meetingId: string, provider: string, model: string): boolean {
+      const row = stmtCountCurrentRagChunksForMeeting.get(meetingId, provider, model) as {
+        cnt: number;
+      };
+      return row.cnt > 0;
+    },
+
+    listMeetingsNeedingRagIndex(
+      provider: string,
+      model: string,
+      scope?: { meetingId?: string; folderId?: string },
+    ): string[] {
+      const clauses = [
+        "m.is_demo = 0",
+        "m.status != 'recording'",
+        "NOT (m.source = 'google_meet_bot' AND (m.bot_status IS NULL OR m.bot_status NOT IN ('done', 'failed')))",
+        "EXISTS (SELECT 1 FROM segments s WHERE s.meeting_id = m.id)",
+        "NOT EXISTS (SELECT 1 FROM rag_chunks rc WHERE rc.meeting_id = m.id AND rc.embedding_provider = ? AND rc.embedding_model = ?)",
+      ];
+      const params: unknown[] = [provider, model];
+      if (scope?.meetingId !== undefined) {
+        clauses.push("m.id = ?");
+        params.push(scope.meetingId);
+      } else if (scope?.folderId !== undefined) {
+        clauses.push("m.folder_id = ?");
+        params.push(scope.folderId);
+      }
+
+      const sql = `SELECT m.id FROM meetings m WHERE ${clauses.join(" AND ")} ORDER BY m.created_at DESC`;
+      const rows = db.prepare(sql).all(...params) as Array<{ id: string }>;
+      return rows.map((r) => r.id);
+    },
+
+    upsertMeetingRagChunks(
+      meetingId: string,
+      meta: RagVectorMeta,
+      chunks: readonly RagChunkWriteInput[],
+    ): boolean {
+      const safeDim = Math.max(1, Math.floor(meta.dimensions));
+      const tx = db.transaction((): boolean => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return false;
+        }
+
+        const exists = Boolean(stmtCheckRagVecTableExists.get());
+        const currentMeta = stmtGetRagVecMeta.get() as
+          { provider: string; model: string; dimensions: number } | undefined;
+        if (!exists || !currentMeta || currentMeta.dimensions !== safeDim) {
+          db.exec("DROP TABLE IF EXISTS rag_vec_idx");
+          stmtClearAllRagChunks.run();
+          db.exec(
+            `CREATE VIRTUAL TABLE rag_vec_idx USING vec0(embedding float[${safeDim}] distance_metric=cosine)`,
+          );
+        }
+        stmtUpsertRagVecMeta.run(meta.provider, meta.model, safeDim);
+
+        if (stmtCheckRagVecTableExists.get()) {
+          db.prepare(
+            "DELETE FROM rag_vec_idx WHERE rowid IN (SELECT chunk_rowid FROM rag_chunks WHERE meeting_id = ?)",
+          ).run(meetingId);
+        }
+        stmtDeleteRagChunksByMeeting.run(meetingId);
+
+        const now = new Date().toISOString();
+        const stmtInsertVec = db.prepare("INSERT INTO rag_vec_idx(rowid, embedding) VALUES (?, ?)");
+        for (const chunk of chunks) {
+          if (chunk.embedding.length !== safeDim) {
+            throw new Error(
+              `Embedding dimension mismatch for meeting ${meetingId}: expected ${safeDim}, got ${chunk.embedding.length}`,
+            );
+          }
+          const info = stmtInsertRagChunk.run(
+            meetingId,
+            chunk.chunkIndex,
+            chunk.startIdx,
+            chunk.endIdx,
+            chunk.startMs,
+            chunk.speaker,
+            chunk.content,
+            meta.provider,
+            meta.model,
+            safeDim,
+            now,
+          );
+          const rowid = BigInt(info.lastInsertRowid);
+          const bytes = Buffer.from(
+            chunk.embedding.buffer,
+            chunk.embedding.byteOffset,
+            chunk.embedding.byteLength,
+          );
+          stmtInsertVec.run(rowid, bytes);
+        }
+        return true;
+      });
+      return tx();
+    },
+
+    searchRagVectors(
+      queryEmbedding: Float32Array,
+      queryOptions: { limit: number; meetingId?: string; folderId?: string },
+    ): RagVectorHit[] {
+      if (!stmtCheckRagVecTableExists.get()) {
+        return [];
+      }
+      const meta = stmtGetRagVecMeta.get() as
+        { provider: string; model: string; dimensions: number } | undefined;
+      if (!meta || meta.dimensions !== queryEmbedding.length) {
+        return [];
+      }
+
+      const safeLimit = Math.max(1, Math.min(50, Math.floor(queryOptions.limit)));
+      const bytes = Buffer.from(
+        queryEmbedding.buffer,
+        queryEmbedding.byteOffset,
+        queryEmbedding.byteLength,
+      );
+
+      let subFilterSql = `
+        SELECT rc.chunk_rowid
+        FROM rag_chunks rc
+        JOIN meetings m ON m.id = rc.meeting_id
+        WHERE m.is_demo = 0
+          AND m.status != 'recording'
+          AND NOT (m.source = 'google_meet_bot' AND (m.bot_status IS NULL OR m.bot_status NOT IN ('done', 'failed')))
+      `;
+      const filterParams: unknown[] = [];
+      if (queryOptions.meetingId !== undefined) {
+        subFilterSql += " AND rc.meeting_id = ?";
+        filterParams.push(queryOptions.meetingId);
+      } else if (queryOptions.folderId !== undefined) {
+        subFilterSql += " AND m.folder_id = ?";
+        filterParams.push(queryOptions.folderId);
+      }
+
+      const knnSql = `
+        SELECT
+          v.rowid AS chunkRowid,
+          v.distance AS distance,
+          rc.meeting_id AS meetingId,
+          m.title AS meetingTitle,
+          rc.chunk_index AS chunkIndex,
+          rc.start_idx AS startIdx,
+          rc.end_idx AS endIdx,
+          rc.start_ms AS startMs,
+          COALESCE(sn.display_name, rc.speaker) AS speaker,
+          rc.content AS content
+        FROM rag_vec_idx v
+        JOIN rag_chunks rc ON rc.chunk_rowid = v.rowid
+        JOIN meetings m ON m.id = rc.meeting_id
+        LEFT JOIN speaker_names sn ON sn.meeting_id = m.id AND sn.speaker = rc.speaker
+        WHERE v.embedding MATCH ?
+          AND v.rowid IN (${subFilterSql})
+          AND v.k = ?
+        ORDER BY v.distance ASC
+      `;
+
+      const rows = db.prepare(knnSql).all(bytes, ...filterParams, safeLimit) as Array<{
+        chunkRowid: number | bigint;
+        distance: number;
+        meetingId: string;
+        meetingTitle: string;
+        chunkIndex: number;
+        startIdx: number;
+        endIdx: number;
+        startMs: number;
+        speaker: string;
+        content: string;
+      }>;
+
+      return rows.map((r) => ({
+        chunkRowid: Number(r.chunkRowid),
+        distance: r.distance,
+        meetingId: r.meetingId,
+        meetingTitle: r.meetingTitle,
+        chunkIndex: r.chunkIndex,
+        startIdx: r.startIdx,
+        endIdx: r.endIdx,
+        startMs: r.startMs,
+        speaker: r.speaker,
+        content: r.content,
+      }));
     },
 
     createShareToken(meetingId: string): string | null {
@@ -1736,12 +2310,16 @@ export function createMeetingRepository(
     },
 
     saveChatPair(input: SaveChatPairInput): boolean {
+      const folderId = input.meetingId !== null ? null : (input.folderId ?? null);
       const tx = db.transaction((): boolean => {
         if (input.meetingId !== null) {
           const meeting = stmtGetMeetingById.get(input.meetingId) as RawMeetingRow | undefined;
           if (!meeting || meeting.is_demo === 1) {
             return false;
           }
+        }
+        if (folderId !== null && !stmtGetFolderById.get(folderId)) {
+          return false;
         }
 
         for (const src of input.sources) {
@@ -1763,6 +2341,7 @@ export function createMeetingRepository(
           id: userId,
           pair_id: pairId,
           meeting_id: input.meetingId,
+          folder_id: folderId,
           role: "user",
           content: input.question,
           mode: null,
@@ -1774,6 +2353,7 @@ export function createMeetingRepository(
           id: assistantId,
           pair_id: pairId,
           meeting_id: input.meetingId,
+          folder_id: folderId,
           role: "assistant",
           content: input.assistantContent,
           mode: input.mode,
@@ -1788,7 +2368,9 @@ export function createMeetingRepository(
         const countRow = (
           input.meetingId !== null
             ? stmtCountMeetingChatMessages.get(input.meetingId)
-            : stmtCountGlobalChatMessages.get()
+            : folderId !== null
+              ? stmtCountFolderChatMessages.get(folderId)
+              : stmtCountGlobalChatMessages.get()
         ) as { cnt: number };
 
         if (countRow.cnt > 200) {
@@ -1796,7 +2378,9 @@ export function createMeetingRepository(
           const pairRows = (
             input.meetingId !== null
               ? stmtOldestMeetingPairIds.all(input.meetingId, excessPairs)
-              : stmtOldestGlobalPairIds.all(excessPairs)
+              : folderId !== null
+                ? stmtOldestFolderPairIds.all(folderId, excessPairs)
+                : stmtOldestGlobalPairIds.all(excessPairs)
           ) as Array<{ pair_id: string }>;
 
           for (const row of pairRows) {
@@ -1810,22 +2394,32 @@ export function createMeetingRepository(
       return tx();
     },
 
-    listChatHistory(meetingId?: string): ChatMessage[] | null {
-      if (meetingId !== undefined) {
-        const meeting = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+    listChatHistory(scope?: ChatScope): ChatMessage[] | null {
+      const normalized = typeof scope === "string" ? { meetingId: scope } : (scope ?? {});
+
+      if (normalized.meetingId !== undefined) {
+        const meeting = stmtGetMeetingById.get(normalized.meetingId) as RawMeetingRow | undefined;
         if (!meeting) {
+          return null;
+        }
+      } else if (normalized.folderId !== undefined) {
+        const folder = stmtGetFolderById.get(normalized.folderId) as RawFolderRow | undefined;
+        if (!folder) {
           return null;
         }
       }
 
       const rows = (
-        meetingId !== undefined
-          ? stmtGetMeetingChatJoined.all(meetingId)
-          : stmtGetGlobalChatJoined.all()
+        normalized.meetingId !== undefined
+          ? stmtGetMeetingChatJoined.all(normalized.meetingId)
+          : normalized.folderId !== undefined
+            ? stmtGetFolderChatJoined.all(normalized.folderId)
+            : stmtGetGlobalChatJoined.all()
       ) as Array<{
         msg_id: string;
         pair_id: string;
         thread_meeting_id: string | null;
+        thread_folder_id: string | null;
         role: string;
         content: string;
         mode: string | null;
@@ -1861,6 +2455,7 @@ export function createMeetingRepository(
             id: row.msg_id,
             pairId: row.pair_id,
             meetingId: row.thread_meeting_id,
+            folderId: row.thread_folder_id ?? null,
             role: ChatRoleSchema.parse(row.role),
             content: row.content,
             mode: row.mode !== null ? AskModeSchema.parse(row.mode) : null,
@@ -1906,13 +2501,24 @@ export function createMeetingRepository(
       return Array.from(byId.values());
     },
 
-    clearChatHistory(meetingId?: string): boolean | null {
-      if (meetingId !== undefined) {
-        const meeting = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+    clearChatHistory(scope?: ChatScope): boolean | null {
+      const normalized = typeof scope === "string" ? { meetingId: scope } : (scope ?? {});
+
+      if (normalized.meetingId !== undefined) {
+        const meeting = stmtGetMeetingById.get(normalized.meetingId) as RawMeetingRow | undefined;
         if (!meeting) {
           return null;
         }
-        stmtDeleteMeetingChatThread.run(meetingId);
+        stmtDeleteMeetingChatThread.run(normalized.meetingId);
+        return true;
+      }
+
+      if (normalized.folderId !== undefined) {
+        const folder = stmtGetFolderById.get(normalized.folderId) as RawFolderRow | undefined;
+        if (!folder) {
+          return null;
+        }
+        stmtDeleteFolderChatThread.run(normalized.folderId);
         return true;
       }
 
@@ -1927,8 +2533,15 @@ export function createMeetingRepository(
           return { deleted: false, audioPath: null };
         }
 
-        // Delete any chat pair (in per-meeting OR global threads) citing this meeting so no quoted question/answer survives.
+        // Delete any chat pair (in per-meeting, folder, OR global threads) citing this meeting so no quoted question/answer survives.
         stmtDeleteChatPairsCitingMeeting.run(meetingId);
+        // Delete RAG vectors & chunks inside the same transaction (vec0 does not cascade automatically).
+        if (stmtCheckRagVecTableExists.get()) {
+          db.prepare(
+            "DELETE FROM rag_vec_idx WHERE rowid IN (SELECT chunk_rowid FROM rag_chunks WHERE meeting_id = ?)",
+          ).run(meetingId);
+        }
+        stmtDeleteRagChunksByMeeting.run(meetingId);
         // Delete FTS5 rows explicitly (FTS5 virtual tables do not support ON DELETE CASCADE).
         stmtDeleteFtsByMeeting.run(meetingId);
         // Clear share token and remove meeting row (cascades to segments, decisions, action_items, highlights, speaker_names, chat_messages).
@@ -1971,6 +2584,12 @@ export function createMeetingRepository(
           }
         }
 
+        if (input.folderId !== undefined && input.folderId !== null) {
+          if (!stmtGetFolderById.get(input.folderId)) {
+            throw new FolderNotFoundError();
+          }
+        }
+
         const id = input.id ?? crypto.randomUUID();
         const now = new Date().toISOString();
         const notesLanguage = NotesLanguageSchema.parse(input.notesLanguage ?? "en");
@@ -1985,6 +2604,7 @@ export function createMeetingRepository(
           is_demo: input.isDemo ? 1 : 0,
           language: input.language,
           notes_language: notesLanguage,
+          folder_id: input.folderId ?? null,
           consent_at: now,
           started_at: now,
           created_at: now,

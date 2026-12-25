@@ -56,11 +56,17 @@ export const SttProviderNameSchema = z.enum([
 
 export const LlmProviderNameSchema = z.enum([
   "mock",
+  "ollama",
   "anthropic",
   "openai",
   "azure-openai",
   "gemini",
 ]);
+
+export const EmbeddingProviderNameSchema = z.enum(["auto", "mock", "ollama"]);
+export const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
+export const DEFAULT_OLLAMA_LLM_MODEL = "qwen2.5:3b";
+export const DEFAULT_OLLAMA_EMBEDDING_MODEL = "nomic-embed-text";
 
 export const BotProviderNameSchema = z.enum(["mock", "recall"]);
 export const RecallRegionSchema = z.enum([
@@ -113,6 +119,12 @@ export const EnvSchema = z
     LLM_API_KEY: z.string().default(""),
     LLM_MODEL: z.preprocess(normalizeLlmModel, z.string().default("")),
     LLM_ENDPOINT: z.preprocess(normalizeLlmEndpoint, z.string().default("")),
+    OLLAMA_BASE_URL: z.preprocess(
+      normalizeLlmEndpoint,
+      z.string().default(DEFAULT_OLLAMA_BASE_URL),
+    ),
+    EMBEDDING_PROVIDER: z.preprocess(emptyToUndefined, EmbeddingProviderNameSchema.default("auto")),
+    EMBEDDING_MODEL: z.preprocess(normalizeLlmModel, z.string().default("")),
     MAX_RECORDING_MINUTES: z.preprocess(
       emptyToUndefined,
       z.coerce.number().int().min(1).max(600).default(120),
@@ -195,6 +207,16 @@ export const EnvSchema = z
           message: "LLM_ENDPOINT must be a valid URL when specified",
         });
       }
+    }
+
+    const ollamaUrl = data.OLLAMA_BASE_URL.trim() || DEFAULT_OLLAMA_BASE_URL;
+    const ollamaUrlCheck = z.string().url().safeParse(ollamaUrl);
+    if (!ollamaUrlCheck.success) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["OLLAMA_BASE_URL"],
+        message: "OLLAMA_BASE_URL must be a valid URL",
+      });
     }
 
     const publicWebhook = data.PUBLIC_WEBHOOK_URL.trim();

@@ -9,6 +9,7 @@ import {
 } from "@vinxa/shared";
 import type { MeetingRepository } from "../db/repository.js";
 import type { LlmProvider } from "../providers/llm.js";
+import type { RagIndexManager } from "../rag/indexer.js";
 import type { TranslationJobManager } from "../translation/pipeline.js";
 import {
   buildChunkPrompts,
@@ -420,6 +421,7 @@ export interface NotesJobManagerOptions {
   repo: MeetingRepository;
   getLlmProvider: (meeting: Pick<Meeting, "isDemo">) => LlmProvider;
   translationManager?: TranslationJobManager;
+  ragIndexManager?: RagIndexManager;
   isDbOpen: () => boolean;
   logger?: NotesAttemptLogger;
   maxConcurrency?: number;
@@ -589,6 +591,8 @@ export class NotesJobManager {
         status: "done",
         notesLanguage: targetNotesLanguage,
       });
+
+      this.options.ragIndexManager?.enqueue(meetingId);
 
       const afterNotes = this.options.repo.getMeeting(meetingId);
       if (afterNotes && !isStale() && this.options.translationManager) {

@@ -197,6 +197,63 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 9,
+    name: "add_folders_and_vector_rag",
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE folders (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          created_at TEXT NOT NULL
+        );
+
+        ALTER TABLE meetings ADD COLUMN folder_id TEXT NULL REFERENCES folders(id) ON DELETE SET NULL;
+        CREATE INDEX idx_meetings_folder_id ON meetings(folder_id);
+
+        ALTER TABLE chat_messages ADD COLUMN folder_id TEXT NULL REFERENCES folders(id) ON DELETE CASCADE;
+        CREATE INDEX idx_chat_messages_folder ON chat_messages(folder_id, created_at);
+
+        CREATE TABLE rag_chunks (
+          chunk_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          chunk_index INTEGER NOT NULL,
+          start_idx INTEGER NOT NULL,
+          end_idx INTEGER NOT NULL,
+          start_ms INTEGER NOT NULL,
+          speaker TEXT NOT NULL,
+          content TEXT NOT NULL,
+          embedding_provider TEXT NOT NULL,
+          embedding_model TEXT NOT NULL,
+          embedding_dim INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE (meeting_id, chunk_index)
+        );
+        CREATE INDEX idx_rag_chunks_meeting ON rag_chunks(meeting_id);
+
+        CREATE TABLE rag_vec_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          dimensions INTEGER NOT NULL
+        );
+      `);
+
+      // Create default vec0 table when sqlite-vec is loaded (standard openDatabase or test helpers).
+      const hasVec = db
+        .prepare("SELECT 1 FROM pragma_function_list WHERE name = 'vec_version'")
+        .get();
+      if (hasVec) {
+        db.exec(`
+          CREATE VIRTUAL TABLE rag_vec_idx USING vec0(
+            embedding float[64] distance_metric=cosine
+          );
+          INSERT INTO rag_vec_meta (id, provider, model, dimensions)
+          VALUES (1, 'mock', 'mock-feature-hash-64', 64);
+        `);
+      }
+    },
+  },
 ];
 
 /**

@@ -35,17 +35,26 @@ export function formatProviderBadge(providers: HealthProviders): {
   tooltip: string;
   isMock: boolean;
 } {
+  const vecLabel = providers.vectorDb ? ` + ${providers.vectorDb}` : "";
   if (providers.stt === "mock" && providers.llm === "mock") {
     return {
-      label: "Mock providers",
+      label: `Mock providers${vecLabel}`,
       tooltip:
-        "Simulated speech-to-text and notes are active (mock providers). No cloud API keys or external calls are made.",
+        "Simulated speech-to-text and notes are active (mock providers) with local sqlite-vec vector index. No cloud API keys or external calls are made.",
       isMock: true,
     };
   }
+  const llmDisplay =
+    providers.llm === "ollama" && providers.llmModel
+      ? `ollama (${providers.llmModel})`
+      : providers.llm;
+  const embedDisplay =
+    providers.embedding && providers.embeddingModel
+      ? ` | Embed: ${providers.embedding} (${providers.embeddingModel})`
+      : "";
   return {
-    label: `Live: ${providers.stt} + ${providers.llm}`,
-    tooltip: `Live providers active: STT (${providers.stt}) and LLM (${providers.llm}).`,
+    label: `Live: ${providers.stt} + ${llmDisplay}${vecLabel}`,
+    tooltip: `STT: ${providers.stt} | LLM: ${llmDisplay}${embedDisplay}${providers.vectorDb ? ` | Vector DB: ${providers.vectorDb}` : ""}`,
     isMock: false,
   };
 }

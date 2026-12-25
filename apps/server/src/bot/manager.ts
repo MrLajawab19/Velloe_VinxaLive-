@@ -285,6 +285,7 @@ export class BotLifecycleManager {
     meetingUrl: string;
     language: SpokenLanguage;
     notesLanguage: NotesLanguage;
+    folderId?: string | null;
     demo: boolean;
   }): Promise<{
     id: string;
@@ -311,6 +312,7 @@ export class BotLifecycleManager {
     const reserved = this.options.repo.reserveBotMeeting({
       language: input.language,
       notesLanguage: input.notesLanguage,
+      folderId: input.folderId ?? null,
       isDemo: input.demo,
       botProvider: effectiveProvider.name,
       botRealtimeMode: realtimeMode,

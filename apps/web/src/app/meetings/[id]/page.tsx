@@ -2,6 +2,7 @@
 
 import {
   ApiErrorSchema,
+  type Folder,
   formatDurationHuman,
   formatMeetingSourceDisplay,
   formatNotesLanguageLabel,
@@ -9,6 +10,7 @@ import {
   hasCompleteEnglishTranslation,
   isBotMeetingUnfinished,
   isPdfNotesLanguageSupported,
+  ListFoldersResponseSchema,
   type MeetingDetail,
   MeetingDetailSchema,
   NOTES_LANGUAGE_META,
@@ -122,6 +124,8 @@ export default function MeetingDetailPage() {
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [folderUpdating, setFolderUpdating] = useState(false);
 
   const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
   const [speakerDraft, setSpeakerDraft] = useState("");
@@ -197,6 +201,20 @@ export default function MeetingDetailPage() {
     void Promise.resolve().then(() => {
       if (!controller.signal.aborted) {
         void fetchMeeting(controller.signal, true);
+        void fetch(`${getApiBaseUrl()}/api/folders`, {
+          signal: controller.signal,
+          cache: "no-store",
+        })
+          .then(async (res) => {
+            if (!res.ok) {
+              return;
+            }
+            const parsed = ListFoldersResponseSchema.safeParse(await res.json());
+            if (parsed.success && !controller.signal.aborted) {
+              setFolders(parsed.data.folders);
+            }
+          })
+          .catch(() => {});
       }
     });
 
@@ -957,6 +975,57 @@ export default function MeetingDetailPage() {
                 ? ` · Duration ${formatDurationHuman(state.meeting.durationMs)}`
                 : ""}
             </p>
+
+            {folders.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                <label htmlFor="meeting-folder-select" className="font-medium text-slate-700">
+                  Folder:
+                </label>
+                <select
+                  id="meeting-folder-select"
+                  disabled={folderUpdating}
+                  value={state.meeting.folderId ?? ""}
+                  onChange={(e) => {
+                    const nextFolderId = e.target.value ? e.target.value : null;
+                    setFolderUpdating(true);
+                    void fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}`, {
+                      method: "PATCH",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ folderId: nextFolderId }),
+                    })
+                      .then(async (res) => {
+                        if (!res.ok) {
+                          const body = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+                          setToastError(
+                            body.success
+                              ? body.data.message
+                              : `Could not update folder (${res.status}).`,
+                          );
+                          return;
+                        }
+                        const parsed = MeetingDetailSchema.safeParse(await res.json());
+                        if (parsed.success) {
+                          setState({ status: "ready", meeting: parsed.data });
+                        }
+                      })
+                      .catch((err) => {
+                        setToastError(
+                          err instanceof Error ? err.message : "Failed to update folder.",
+                        );
+                      })
+                      .finally(() => setFolderUpdating(false));
+                  }}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800"
+                >
+                  <option value="">Unfiled</option>
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <button

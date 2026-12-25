@@ -12,7 +12,9 @@ import { createMeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
 import { NotesJobManager } from "./notes/pipeline.js";
 import type { SpeakerRefinementClient } from "./providers/deepgram-refinement.js";
+import type { EmbeddingProvider } from "./providers/embedding.js";
 import {
+  createEmbeddingProvider,
   createRealBotProvider,
   createResolveProviders,
   createSpeakerRefinementClient,
@@ -20,6 +22,7 @@ import {
 } from "./providers/factory.js";
 import type { LlmProvider } from "./providers/llm.js";
 import type { SttProvider } from "./providers/stt.js";
+import { RagIndexManager } from "./rag/indexer.js";
 import { registerAskRoutes } from "./routes/ask.js";
 import { registerMeetingRoutes, sendApiError } from "./routes/meetings.js";
 import {
@@ -36,6 +39,7 @@ export interface BuildAppOptions {
   resolveProviders?: ResolveProvidersFn;
   createSttProvider?: (env: ServerEnv) => SttProvider;
   createLlmProvider?: (env: ServerEnv) => LlmProvider;
+  createEmbeddingProvider?: (env: ServerEnv) => EmbeddingProvider;
   createRefinementClient?: (env: ServerEnv) => SpeakerRefinementClient | null;
   createBotProvider?: (env: ServerEnv) => MeetingBotProvider | null;
   mockBotProvider?: MockBotProvider;
@@ -50,6 +54,7 @@ export interface BuildAppOptions {
   notesManager?: NotesJobManager;
   refinementManager?: SpeakerRefinementManager;
   translationManager?: TranslationJobManager;
+  ragIndexManager?: RagIndexManager;
   runStartupNotes?: boolean;
   notesAttemptTimeoutMs?: number;
   notesMaxConcurrency?: number;
@@ -129,11 +134,23 @@ export async function buildApp(
       createSttProvider: options.createSttProvider,
       createLlmProvider: options.createLlmProvider,
     });
+  const embeddingProvider = options.createEmbeddingProvider
+    ? options.createEmbeddingProvider(env)
+    : createEmbeddingProvider(env);
+  const ragIndexManager =
+    options.ragIndexManager ??
+    new RagIndexManager({
+      repo,
+      getEmbeddingProvider: () => embeddingProvider,
+      isDbOpen: () => db.open,
+      logger: app.log,
+    });
   const translationManager =
     options.translationManager ??
     new TranslationJobManager({
       repo,
       getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
+      ragIndexManager,
       isDbOpen: () => db.open,
       logger: app.log,
       attemptTimeoutMs: options.translationAttemptTimeoutMs,
@@ -147,6 +164,7 @@ export async function buildApp(
       repo,
       getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
       translationManager,
+      ragIndexManager,
       isDbOpen: () => db.open,
       logger: app.log,
       attemptTimeoutMs: options.notesAttemptTimeoutMs,
@@ -290,6 +308,16 @@ export async function buildApp(
     };
   });
 
+  app.get("/api/rag/status", async () => {
+    const ragMeta = repo.getRagVectorMeta();
+    return {
+      vectorDb: "sqlite-vec",
+      llmProvider: env.LLM_PROVIDER,
+      embeddingProvider: embeddingProvider.name,
+      embeddingDimensions: ragMeta?.dimensions ?? null,
+    };
+  });
+
   let isStreamActive = (_meetingId: string) => false;
 
   registerMeetingRoutes(app, repo, {
@@ -298,6 +326,7 @@ export async function buildApp(
     notesManager,
     refinementManager,
     translationManager,
+    ragIndexManager,
     botManager,
     getBotCapabilities,
     botNow: options.botNow,
@@ -310,6 +339,8 @@ export async function buildApp(
   });
   registerAskRoutes(app, repo, {
     getLlmProvider: () => resolveProviders({ isDemo: false }).llm(),
+    getEmbeddingProvider: () => embeddingProvider,
+    ragIndexManager,
     now: options.askNow,
     maxRequestsPerMinute: options.askRateLimitMax,
     attemptTimeoutMs: options.askAttemptTimeoutMs,
@@ -334,6 +365,7 @@ export async function buildApp(
     await refinementManager.shutdown(10_000);
     await notesManager.shutdown(10_000);
     await translationManager.shutdown(10_000);
+    await ragIndexManager.shutdown(10_000);
     if (ownsDb && db.open) {
       db.close();
     }

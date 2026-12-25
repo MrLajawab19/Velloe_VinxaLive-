@@ -1,12 +1,20 @@
 import type { Meeting } from "@vinxa/shared";
 import type { MeetingBotProvider } from "../bot/types.js";
 import { RecallBotProvider } from "../bot/recall-bot.js";
-import type { ServerEnv } from "../env.js";
+import {
+  DEFAULT_OLLAMA_BASE_URL,
+  DEFAULT_OLLAMA_EMBEDDING_MODEL,
+  DEFAULT_OLLAMA_LLM_MODEL,
+  type ServerEnv,
+} from "../env.js";
 import { DeepgramRefinementClient, type SpeakerRefinementClient } from "./deepgram-refinement.js";
 import { DeepgramSttProvider } from "./deepgram-stt.js";
+import { type EmbeddingProvider, MockEmbeddingProvider } from "./embedding.js";
+import { OllamaEmbeddingProvider } from "./embedding-ollama.js";
 import type { LlmProvider } from "./llm.js";
 import { AnthropicLlmProvider } from "./llm-anthropic.js";
 import { GeminiLlmProvider } from "./llm-gemini.js";
+import { OllamaLlmProvider } from "./llm-ollama.js";
 import { OpenAiLlmProvider } from "./llm-openai.js";
 import { MockLlmProvider } from "./mock-llm.js";
 import { MockSttProvider } from "./mock-stt.js";
@@ -95,11 +103,17 @@ export function createSpeakerRefinementClient(
  */
 export function createLlmProvider(
   env: Pick<ServerEnv, "LLM_PROVIDER"> &
-    Partial<Pick<ServerEnv, "LLM_API_KEY" | "LLM_MODEL" | "LLM_ENDPOINT">>,
+    Partial<Pick<ServerEnv, "LLM_API_KEY" | "LLM_MODEL" | "LLM_ENDPOINT" | "OLLAMA_BASE_URL">>,
 ): LlmProvider {
   switch (env.LLM_PROVIDER) {
     case "mock":
       return new MockLlmProvider();
+    case "ollama": {
+      const model = env.LLM_MODEL?.trim() || DEFAULT_OLLAMA_LLM_MODEL;
+      const endpoint =
+        env.LLM_ENDPOINT?.trim() || env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL;
+      return new OllamaLlmProvider({ model, endpoint });
+    }
     case "gemini":
     case "openai":
     case "anthropic": {
@@ -127,6 +141,39 @@ export function createLlmProvider(
         `LLM provider "${env.LLM_PROVIDER}" is not implemented yet. Use LLM_PROVIDER=mock, gemini, openai, or anthropic.`,
       );
   }
+}
+
+/**
+ * Resolves whether embeddings run via Ollama or deterministic offline mock vectors.
+ */
+export function resolveEffectiveEmbeddingProviderName(
+  env: Pick<ServerEnv, "LLM_PROVIDER"> & Partial<Pick<ServerEnv, "EMBEDDING_PROVIDER">>,
+): "mock" | "ollama" {
+  const configured = env.EMBEDDING_PROVIDER ?? "auto";
+  if (configured === "mock") {
+    return "mock";
+  }
+  if (configured === "ollama" || env.LLM_PROVIDER === "ollama") {
+    return "ollama";
+  }
+  return "mock";
+}
+
+/**
+ * Selects the configured embedding provider (Ollama /api/embed or deterministic offline mock vectors).
+ */
+export function createEmbeddingProvider(
+  env: Pick<ServerEnv, "LLM_PROVIDER"> &
+    Partial<Pick<ServerEnv, "EMBEDDING_PROVIDER" | "EMBEDDING_MODEL" | "OLLAMA_BASE_URL">>,
+): EmbeddingProvider {
+  const resolved = resolveEffectiveEmbeddingProviderName(env);
+  if (resolved === "mock") {
+    return new MockEmbeddingProvider();
+  }
+  return new OllamaEmbeddingProvider({
+    model: env.EMBEDDING_MODEL?.trim() || DEFAULT_OLLAMA_EMBEDDING_MODEL,
+    endpoint: env.OLLAMA_BASE_URL?.trim() || DEFAULT_OLLAMA_BASE_URL,
+  });
 }
 
 /**

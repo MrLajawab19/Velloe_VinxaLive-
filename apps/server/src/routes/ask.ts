@@ -10,8 +10,10 @@ import {
   resolveSavedAssistantContent,
 } from "../ask/ask.js";
 import type { MeetingRepository } from "../db/repository.js";
+import type { EmbeddingProvider } from "../providers/embedding.js";
 import type { LlmProvider } from "../providers/llm.js";
 import { LlmAuthError, LlmModelNotFoundError, LlmTransientError } from "../providers/llm-http.js";
+import type { RagIndexManager } from "../rag/indexer.js";
 import { sendApiError } from "./meetings.js";
 
 function formatZodError(err: ZodError): string {
@@ -25,6 +27,8 @@ function formatZodError(err: ZodError): string {
 
 export interface RegisterAskRoutesOptions {
   getLlmProvider: () => LlmProvider;
+  getEmbeddingProvider?: () => EmbeddingProvider;
+  ragIndexManager?: RagIndexManager;
   now?: () => number;
   maxRequestsPerMinute?: number;
   rateLimitWindowMs?: number;
@@ -51,8 +55,8 @@ export function registerAskRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
     }
 
-    const { question, meetingId, save } = parsed.data;
-    const scope: "single" | "all" = meetingId ? "single" : "all";
+    const { question, meetingId, folderId, save } = parsed.data;
+    const scope: "single" | "folder" | "all" = meetingId ? "single" : folderId ? "folder" : "all";
 
     if (meetingId !== undefined) {
       const meeting = repo.getMeeting(meetingId);
@@ -75,6 +79,11 @@ export function registerAskRoutes(
           "Wait until recording and final transcript processing finish before asking questions about this meeting",
         );
       }
+    } else if (folderId !== undefined) {
+      const folder = repo.getFolder(folderId);
+      if (!folder) {
+        return sendApiError(reply, 404, "not_found", "Folder not found");
+      }
     }
 
     const limitResult = rateLimiter.consume();
@@ -93,14 +102,18 @@ export function registerAskRoutes(
       const result = await answerAskQuestion({
         repo,
         getLlmProvider: options.getLlmProvider,
+        getEmbeddingProvider: options.getEmbeddingProvider,
+        ragIndexManager: options.ragIndexManager,
         question,
         meetingId,
+        folderId,
         attemptTimeoutMs: options.attemptTimeoutMs ?? ASK_ATTEMPT_TIMEOUT_MS,
       });
 
       if (save) {
         repo.saveChatPair({
           meetingId: meetingId ?? null,
+          folderId: meetingId ? null : (folderId ?? null),
           question,
           assistantContent: resolveSavedAssistantContent(result.response),
           mode: result.response.mode,
@@ -113,10 +126,15 @@ export function registerAskRoutes(
         });
       }
 
+      if (result.retrievalMode) {
+        reply.header("X-Vinxa-Retrieval-Mode", result.retrievalMode);
+      }
+
       request.log.info(
         {
           scope,
           mode: result.response.mode,
+          retrievalMode: result.retrievalMode ?? "keyword_fts",
           meetingsCount: result.meetingsCount,
           passagesCount: result.passagesCount,
           durationMs: Date.now() - startedMs,
@@ -166,9 +184,17 @@ export function registerAskRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
     }
 
-    const messages = repo.listChatHistory(parsed.data.meetingId);
+    const messages = repo.listChatHistory({
+      meetingId: parsed.data.meetingId,
+      folderId: parsed.data.folderId,
+    });
     if (messages === null) {
-      return sendApiError(reply, 404, "not_found", "Meeting not found");
+      return sendApiError(
+        reply,
+        404,
+        "not_found",
+        parsed.data.folderId ? "Folder not found" : "Meeting not found",
+      );
     }
 
     return { messages };
@@ -180,9 +206,17 @@ export function registerAskRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
     }
 
-    const cleared = repo.clearChatHistory(parsed.data.meetingId);
+    const cleared = repo.clearChatHistory({
+      meetingId: parsed.data.meetingId,
+      folderId: parsed.data.folderId,
+    });
     if (cleared === null) {
-      return sendApiError(reply, 404, "not_found", "Meeting not found");
+      return sendApiError(
+        reply,
+        404,
+        "not_found",
+        parsed.data.folderId ? "Folder not found" : "Meeting not found",
+      );
     }
 
     return reply.code(204).send();

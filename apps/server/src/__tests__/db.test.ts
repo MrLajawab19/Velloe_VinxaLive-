@@ -37,11 +37,11 @@ describe("SQLite database & repository", () => {
       expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(db.pragma("secure_delete", { simple: true })).toBe(1);
       expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
-      expect(db.pragma("user_version", { simple: true })).toBe(8);
+      expect(db.pragma("user_version", { simple: true })).toBe(9);
 
       // Running migrations twice must be idempotent.
       expect(() => runMigrations(db)).not.toThrow();
-      expect(db.pragma("user_version", { simple: true })).toBe(8);
+      expect(db.pragma("user_version", { simple: true })).toBe(9);
 
       const repo = createMeetingRepository(db, { audioDir });
       const created = repo.createMeeting({ source: "mic", language: "en" });
@@ -300,7 +300,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(9);
       const cols = upgraded.pragma("table_info('meetings')") as Array<{ name: string }>;
       expect(cols.filter((c) => c.name === "speaker_refinement")).toHaveLength(1);
       expect(cols.filter((c) => c.name === "notes_language")).toHaveLength(1);
@@ -379,7 +379,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(9);
       const repo = createMeetingRepository(upgraded, { audioDir });
       const oldRow = repo.getMeeting("old-v5-id");
       expect(oldRow).not.toBeNull();
@@ -458,7 +458,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(9);
       const repo = createMeetingRepository(upgraded, { audioDir });
       const oldRow = repo.getMeeting("old-v6-hi");
       expect(oldRow).not.toBeNull();
@@ -540,7 +540,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(9);
       const repo = createMeetingRepository(upgraded, { audioDir });
       const legacy = repo.getMeeting("old-v7-mic");
       expect(legacy).not.toBeNull();
@@ -551,6 +551,108 @@ describe("SQLite database & repository", () => {
       expect(legacy?.speakerNames).toEqual({ "Speaker 1": "Aarav" });
       expect(legacy?.segments[0]?.participantId).toBeNull();
       expect(legacy?.segments[0]?.text).toBe("Legacy mic transcript line.");
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades an existing v8 database cleanly to v9 with folders, chat folder_id, and sqlite-vec tables", () => {
+    const { dbPath, audioDir } = makeTempEnv();
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const v8Db = new Database(dbPath);
+    v8Db.exec(`
+      CREATE TABLE meetings (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source TEXT NOT NULL,
+        language TEXT NOT NULL,
+        consent_at TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        summary TEXT,
+        share_token TEXT UNIQUE,
+        audio_path TEXT,
+        created_at TEXT NOT NULL,
+        last_notes_error TEXT,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        speaker_refinement TEXT NULL,
+        notes_language TEXT NOT NULL DEFAULT 'en',
+        translation_status TEXT NULL,
+        bot_provider TEXT NULL,
+        bot_id TEXT NULL,
+        bot_status TEXT NULL,
+        bot_error_code TEXT NULL,
+        bot_transcript_status TEXT NULL,
+        bot_media_deletion_status TEXT NULL,
+        bot_realtime_mode INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE segments (
+        id TEXT PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        idx INTEGER NOT NULL,
+        speaker TEXT NOT NULL,
+        participant_id TEXT NULL,
+        provider_event_key TEXT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        text_en TEXT NULL
+      );
+      CREATE TABLE decisions (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL);
+      CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT, due TEXT);
+      CREATE TABLE highlights (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, at_ms INTEGER NOT NULL, label TEXT NOT NULL);
+      CREATE TABLE speaker_names (meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY (meeting_id, speaker));
+      CREATE VIRTUAL TABLE search_idx USING fts5(meeting_id UNINDEXED, title, summary, segments_text, decisions_text, action_items_text);
+      CREATE TABLE chat_messages (
+        id TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        meeting_id TEXT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        mode TEXT NULL,
+        found INTEGER NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE chat_message_sources (
+        message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        meeting_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        idx INTEGER NOT NULL
+      );
+      CREATE TABLE meeting_participants (
+        id TEXT PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        platform_participant_id TEXT NOT NULL,
+        speaker_key TEXT NOT NULL,
+        display_name TEXT NULL,
+        is_host INTEGER NOT NULL DEFAULT 0,
+        joined_at TEXT NULL,
+        left_at TEXT NULL,
+        UNIQUE (meeting_id, platform_participant_id)
+      );
+      CREATE TABLE bot_webhook_events (
+        event_id TEXT PRIMARY KEY,
+        bot_id TEXT NULL,
+        event_type TEXT NOT NULL,
+        received_at TEXT NOT NULL
+      );
+      INSERT INTO meetings (id, title, status, source, language, notes_language, consent_at, started_at, summary, created_at)
+      VALUES ('old-v8-id', 'Legacy V8 Call', 'done', 'mic', 'en', 'en', '2026-12-04T10:00:00Z', '2026-12-04T10:00:00Z', 'V8 summary.', '2026-12-04T10:00:00Z');
+    `);
+    v8Db.pragma("user_version = 8");
+    v8Db.close();
+
+    const upgraded = openDatabase(dbPath);
+    try {
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(9);
+      const repo = createMeetingRepository(upgraded, { audioDir });
+      const legacy = repo.getMeeting("old-v8-id");
+      expect(legacy).not.toBeNull();
+      expect(legacy?.folderId).toBeNull();
+      expect(legacy?.folderName).toBeNull();
+      expect(repo.getRagVectorMeta()?.dimensions).toBe(64);
     } finally {
       upgraded.close();
     }

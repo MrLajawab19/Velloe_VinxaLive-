@@ -434,6 +434,47 @@ export function isPdfNotesLanguageSupported(code: string): boolean {
   return true;
 }
 
+export const FolderNameInputSchema = z
+  .string()
+  .transform(sanitizeSingleLineInput)
+  .pipe(
+    z
+      .string()
+      .min(1, "Folder name must be 1 to 80 characters")
+      .max(80, "Folder name must be 1 to 80 characters"),
+  );
+
+export const FolderSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  createdAt: z.string().min(1),
+  meetingCount: z.number().int().nonnegative().default(0),
+});
+export type Folder = z.infer<typeof FolderSchema>;
+
+export const CreateFolderBodySchema = z
+  .object({
+    name: FolderNameInputSchema,
+  })
+  .strict();
+export type CreateFolderBody = z.infer<typeof CreateFolderBodySchema>;
+
+export const UpdateFolderBodySchema = z
+  .object({
+    name: FolderNameInputSchema,
+  })
+  .strict();
+export type UpdateFolderBody = z.infer<typeof UpdateFolderBodySchema>;
+
+export const ListFoldersResponseSchema = z.object({
+  folders: z.array(FolderSchema),
+});
+export type ListFoldersResponse = z.infer<typeof ListFoldersResponseSchema>;
+
+export const FolderIdParamsSchema = z.object({
+  id: z.string().min(1),
+});
+
 export const MeetingSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -442,6 +483,8 @@ export const MeetingSchema = z.object({
   isDemo: z.boolean().default(false),
   language: z.string().min(1),
   notesLanguage: NotesLanguageSchema.default("en"),
+  folderId: z.string().nullable().default(null),
+  folderName: z.string().nullable().default(null),
   consentAt: z.string().min(1),
   startedAt: z.string().min(1),
   endedAt: z.string().nullable(),
@@ -491,6 +534,7 @@ export const CreateMeetingBodySchema = z
     source: z.enum(["mic", "tab", "both"]),
     language: SpokenLanguageSchema.default("en"),
     notesLanguage: NotesLanguageSchema.default("en"),
+    folderId: z.string().trim().min(1).nullable().optional(),
     demo: z.boolean().default(false),
   })
   .strict();
@@ -508,6 +552,7 @@ export const CreateBotMeetingBodySchema = z
       }),
     language: SpokenLanguageSchema.default("en"),
     notesLanguage: NotesLanguageSchema.default("en"),
+    folderId: z.string().trim().min(1).nullable().optional(),
     demo: z.boolean().default(false),
   })
   .strict();
@@ -602,6 +647,7 @@ export const UpdateMeetingBodySchema = z
           .max(120, "Title must be 1 to 120 characters"),
       )
       .optional(),
+    folderId: z.string().trim().min(1, "folderId cannot be empty").nullable().optional(),
     speakerNames: z
       .record(
         z.string().regex(SPEAKER_KEY_REGEX, "Speaker key must match 'Speaker N'"),
@@ -638,9 +684,13 @@ export const UpdateMeetingBodySchema = z
       .optional(),
   })
   .strict()
-  .refine((val) => val.title !== undefined || val.speakerNames !== undefined, {
-    message: "At least one of title or speakerNames must be provided",
-  });
+  .refine(
+    (val) =>
+      val.title !== undefined || val.speakerNames !== undefined || val.folderId !== undefined,
+    {
+      message: "At least one of title, folderId, or speakerNames must be provided",
+    },
+  );
 export type UpdateMeetingBody = z.infer<typeof UpdateMeetingBodySchema>;
 
 export const ShareMeetingResponseSchema = z.object({
@@ -733,6 +783,10 @@ export type SharedMeetingView = z.infer<typeof SharedMeetingViewSchema>;
 export const HealthProvidersSchema = z.object({
   stt: z.string().min(1),
   llm: z.string().min(1),
+  llmModel: z.string().optional(),
+  embedding: z.string().optional(),
+  embeddingModel: z.string().optional(),
+  vectorDb: z.string().optional(),
   bot: BotProviderSchema.optional(),
 });
 export type HealthProviders = z.infer<typeof HealthProvidersSchema>;
@@ -753,6 +807,9 @@ export const ASK_NOT_FOUND_MESSAGE = "I couldn't find that in your saved meeting
 export const ASK_MOCK_PASSAGES_MESSAGE =
   "Mock mode: showing matching passages only (no AI answer).";
 
+export const AskRetrievalModeSchema = z.enum(["hybrid_vector", "keyword_fts", "full_transcript"]);
+export type AskRetrievalMode = z.infer<typeof AskRetrievalModeSchema>;
+
 export const AskRequestBodySchema = z
   .object({
     question: z
@@ -765,9 +822,13 @@ export const AskRequestBodySchema = z
           .max(500, "Question must be 3 to 500 characters"),
       ),
     meetingId: z.string().trim().min(1, "meetingId cannot be empty").optional(),
+    folderId: z.string().trim().min(1, "folderId cannot be empty").optional(),
     save: z.boolean().optional().default(false),
   })
-  .strict();
+  .strict()
+  .refine((val) => !(val.meetingId !== undefined && val.folderId !== undefined), {
+    message: "Specify either meetingId or folderId, not both",
+  });
 export type AskRequestBody = z.infer<typeof AskRequestBodySchema>;
 
 export const AskSourceSchema = z.object({
@@ -788,6 +849,7 @@ export const AskResponseSchema = z.object({
   found: z.boolean(),
   answer: z.string().nullable(),
   mode: AskModeSchema,
+  retrievalMode: AskRetrievalModeSchema.optional(),
   sources: z.array(AskSourceSchema),
 });
 export type AskResponse = z.infer<typeof AskResponseSchema>;
@@ -802,15 +864,21 @@ export type LlmAskOutput = z.infer<typeof LlmAskOutputSchema>;
 export const ChatRoleSchema = z.enum(["user", "assistant"]);
 export type ChatRole = z.infer<typeof ChatRoleSchema>;
 
-export const ChatQuerySchema = z.object({
-  meetingId: z.string().trim().min(1, "meetingId cannot be empty").optional(),
-});
+export const ChatQuerySchema = z
+  .object({
+    meetingId: z.string().trim().min(1, "meetingId cannot be empty").optional(),
+    folderId: z.string().trim().min(1, "folderId cannot be empty").optional(),
+  })
+  .refine((val) => !(val.meetingId !== undefined && val.folderId !== undefined), {
+    message: "Specify either meetingId or folderId, not both",
+  });
 export type ChatQuery = z.infer<typeof ChatQuerySchema>;
 
 export const ChatMessageSchema = z.object({
   id: z.string().min(1),
   pairId: z.string().min(1),
   meetingId: z.string().nullable(),
+  folderId: z.string().nullable().default(null),
   role: ChatRoleSchema,
   content: z.string(),
   mode: AskModeSchema.nullable(),

@@ -22,6 +22,7 @@ export interface AskPanelProps {
   scopeTitle: string;
   headingId?: string;
   meetingId?: string;
+  folderId?: string;
   placeholder?: string;
   enableHistory?: boolean;
 }
@@ -30,6 +31,7 @@ function buildLocalChatPair(
   question: string,
   response: AskResponse,
   meetingId?: string,
+  folderId?: string,
 ): [ChatMessage, ChatMessage] {
   const nowMs = Date.now();
   const baseId = `${nowMs}-${Math.random().toString(16).slice(2, 8)}`;
@@ -44,6 +46,7 @@ function buildLocalChatPair(
       id: `${baseId}-u`,
       pairId: baseId,
       meetingId: meetingId ?? null,
+      folderId: meetingId ? null : (folderId ?? null),
       role: "user",
       content: question,
       mode: null,
@@ -55,6 +58,7 @@ function buildLocalChatPair(
       id: `${baseId}-a`,
       pairId: baseId,
       meetingId: meetingId ?? null,
+      folderId: meetingId ? null : (folderId ?? null),
       role: "assistant",
       content: assistantContent,
       mode: response.mode,
@@ -69,6 +73,7 @@ export function AskPanel({
   scopeTitle,
   headingId,
   meetingId,
+  folderId,
   placeholder,
   enableHistory = false,
 }: AskPanelProps) {
@@ -99,9 +104,14 @@ export function AskPanel({
 
     const chatUrl = meetingId
       ? `${getApiBaseUrl()}/api/chat?meetingId=${encodeURIComponent(meetingId)}`
-      : `${getApiBaseUrl()}/api/chat`;
+      : folderId
+        ? `${getApiBaseUrl()}/api/chat?folderId=${encodeURIComponent(folderId)}`
+        : `${getApiBaseUrl()}/api/chat`;
 
     void (async () => {
+      setHistoryLoading(true);
+      setMessages([]);
+      setError(null);
       try {
         const res = await fetch(chatUrl, {
           signal: controller.signal,
@@ -142,7 +152,7 @@ export function AskPanel({
     return () => {
       controller.abort();
     };
-  }, [enableHistory, meetingId]);
+  }, [enableHistory, folderId, meetingId]);
 
   useEffect(() => {
     return () => {
@@ -182,7 +192,9 @@ export function AskPanel({
         body: JSON.stringify(
           meetingId
             ? { question: cleaned, meetingId, save: enableHistory }
-            : { question: cleaned, save: enableHistory },
+            : folderId
+              ? { question: cleaned, folderId, save: enableHistory }
+              : { question: cleaned, save: enableHistory },
         ),
         signal: controller.signal,
       });
@@ -214,7 +226,7 @@ export function AskPanel({
       }
 
       if (seq === requestSeqRef.current) {
-        const pair = buildLocalChatPair(cleaned, parsed.data, meetingId);
+        const pair = buildLocalChatPair(cleaned, parsed.data, meetingId, folderId);
         setMessages((prev) => [...prev, pair[0], pair[1]].slice(-100));
         setQuestion("");
       }
@@ -246,12 +258,14 @@ export function AskPanel({
     }
     setClearPending(true);
     setClearError(null);
-    const chatUrl = meetingId
+    const clearChatUrl = meetingId
       ? `${getApiBaseUrl()}/api/chat?meetingId=${encodeURIComponent(meetingId)}`
-      : `${getApiBaseUrl()}/api/chat`;
+      : folderId
+        ? `${getApiBaseUrl()}/api/chat?folderId=${encodeURIComponent(folderId)}`
+        : `${getApiBaseUrl()}/api/chat`;
 
     try {
-      const res = await fetch(chatUrl, { method: "DELETE" });
+      const res = await fetch(clearChatUrl, { method: "DELETE" });
       if (!res.ok) {
         const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
         setClearError(
@@ -297,7 +311,9 @@ export function AskPanel({
           >
             {scopeTitle}
           </h2>
-          <span className="text-xs text-slate-500">Keyword-retrieved transcript Q&amp;A</span>
+          <span className="text-xs text-slate-500">
+            Hybrid Vector RAG (sqlite-vec + FTS5) Q&amp;A
+          </span>
         </div>
 
         {enableHistory && messages.length > 0 && (
@@ -468,8 +484,10 @@ export function AskPanel({
         title="Clear chat history?"
         description={
           meetingId
-            ? "Clearing this meeting's chat permanently deletes all saved questions and answers in this meeting's Q&A thread. Saved transcript segments, notes, and Dashboard global chat are not affected."
-            : "Clearing global chat permanently deletes all saved questions and answers in the Dashboard Q&A thread. Saved meetings, transcripts, notes, and per-meeting Q&A threads are not affected."
+            ? "Clearing this meeting's chat permanently deletes all saved questions and answers in this meeting's Q&A thread. Saved transcript segments, notes, and other threads are not affected."
+            : folderId
+              ? "Clearing this folder's chat permanently deletes all saved questions and answers for this folder. Meetings, transcripts, and notes are not affected."
+              : "Clearing global chat permanently deletes all saved questions and answers in the Dashboard Q&A thread. Saved meetings, transcripts, notes, and folder/meeting threads are not affected."
         }
         confirmLabel="Clear chat"
         pending={clearPending}

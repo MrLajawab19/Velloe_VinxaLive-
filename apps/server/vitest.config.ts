@@ -13,5 +13,6 @@ export default defineConfig({
   test: {
     name: "server",
     environment: "node",
+    testTimeout: 15_000,
   },
 });

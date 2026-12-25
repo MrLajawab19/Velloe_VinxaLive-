@@ -180,3 +180,23 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
     - Start a restricted tunnel forwarding ONLY `PORT 4001` (`WEBHOOK_INGRESS_PORT`) and configure `PUBLIC_WEBHOOK_URL=https://<tunnel-host>` and your Recall workspace webhook URL `https://<tunnel-host>/api/webhooks/recall`.
     - Have 3 participants join a Google Meet on separate devices (`Participant A`, `Participant B`, `Participant C`), paste the link on `/record`, accept consent, admit **Vinxa Bot** from the waiting room, speak individually and briefly talk over each other (`Participant B` overlapping `Participant C`), then click **Remove Vinxa Bot** or end the call.
     - Verify live statuses (`Joining -> Waiting for host admission -> Recording -> Call ended -> Processing final transcript -> Ready`), preserved overlapping segments attributed accurately by platform participant name, `Provider media deleted` confirmation, and `404` on `/api/meetings` through the tunnel URL.
+
+## 13. Local Ollama + Folders + `sqlite-vec` Hybrid Vector RAG
+
+1. Pull a small local chat model and embedding model with Ollama:
+   ```powershell
+   ollama pull qwen2.5:3b
+   ollama pull nomic-embed-text
+   ```
+2. Set `.env`:
+   ```env
+   LLM_PROVIDER=ollama
+   LLM_MODEL=qwen2.5:3b
+   OLLAMA_BASE_URL=http://127.0.0.1:11434
+   EMBEDDING_PROVIDER=auto
+   EMBEDDING_MODEL=nomic-embed-text
+   ```
+3. Run `npm run check:providers` to confirm `LLM (ollama)` and `Embedding (ollama nomic-embed-text)` report `OK`, then start `npm run dev`.
+4. Open `/dashboard`, create two folders (e.g. **Engineering** and **Finance**), and move meetings into them via the Folder dropdowns.
+5. Select **Engineering** in the Folders bar and ask a question in **Ask folder: Engineering** — verify the answer cites only meetings in **Engineering**, persisted cleanly under that folder's chat thread.
+6. Open any single meeting (`/meetings/<id>`) and ask a question in its meeting Ask panel — verify single-meeting Q&A works independently from folder-level Q&A.

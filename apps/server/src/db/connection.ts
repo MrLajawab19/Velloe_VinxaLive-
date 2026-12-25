@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import * as sqliteVec from "sqlite-vec";
 import { REPO_ROOT } from "../env.js";
 import { runMigrations } from "./migrations.js";
 
@@ -14,7 +15,7 @@ export function resolveRepoPath(targetPath: string): string {
 }
 
 /**
- * Opens a SQLite database with foreign_keys, secure_delete, and WAL enabled, then runs migrations.
+ * Opens a SQLite database with foreign_keys, secure_delete, and WAL enabled, loads sqlite-vec, then runs migrations.
  */
 export function openDatabase(databasePath: string): Database.Database {
   const target = databasePath === ":memory:" ? ":memory:" : resolveRepoPath(databasePath);
@@ -36,6 +37,7 @@ export function openDatabase(databasePath: string): Database.Database {
     throw new Error("SQLite foreign_keys PRAGMA could not be enabled");
   }
 
+  sqliteVec.load(db);
   runMigrations(db);
   return db;
 }

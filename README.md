@@ -13,7 +13,7 @@ Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 - **Live speaker-labeled transcription & resilient WS reconnect:** Stream live partials (`[mm:ss] Speaker ?:` when unknown or the last known normalized speaker with a `Live` badge) and timestamped finals (`[mm:ss] Speaker N: ...`) over WebSocket (`/ws/meetings/:id/stream`) formatted consistently across live UI, meeting view, shared view, Markdown/PDF exports, Ask passages, and notes via one shared helper, with up to 30 s local buffering and 5 backoff reconnect attempts.
 - **Demo Mode fallback & database seed:** Clearly labeled **Demo mode (simulated conversation, no microphone)** on `/record` and idempotent `npm run seed` (`3` sample meetings including mixed Hindi/English) using local mocks cleanly without calling external APIs.
 - **Background AI notes (`NotesJobManager`):** Immediate stop -> SQLite persistence -> non-blocking structured notes (`title`, `summary`, `decisions`, `actionItems` with transcript-verified owners) with Zod validation, 1 retry, and non-destructive regeneration.
-- **Library, full-text search, Ask Q&A with saved chat history, rename & exports:** SQLite FTS5 keyword search with highlighted snippets (including Devanagari/Hindi), grounded **Ask your meetings** Q&A (`POST /api/ask`, single-meeting or cross-meeting keyword retrieval with cited `[mm:ss] Speaker` sources, persisted per-thread history via `GET/DELETE /api/chat` with live source re-hydration and 200-message pair pruning, mock `passages_only` fallback, rate-limited at 10 req/min), inline meeting title editing, safe per-meeting speaker renaming/resetting, and neutralized `.md` + static-OFL Unicode `.pdf` exports (`Noto Sans` + `Noto Sans Devanagari`).
+- **Library, folders, full-text search, Hybrid Vector RAG Q&A & exports:** Organize meetings into folders (`GET/POST/PATCH/DELETE /api/folders`), SQLite FTS5 keyword search with highlighted snippets (including Devanagari/Hindi), embedded **`sqlite-vec`** Vector DB (`rag_vec_idx` cosine `vec0` + `FTS5` Reciprocal Rank Fusion RAG) for grounded Q&A across a **single meeting**, a **specific folder of meetings**, or all meetings (`POST /api/ask`, `GET/DELETE /api/chat` per-thread history, mock `passages_only` fallback, rate-limited at 10 req/min), inline meeting title editing, safe per-meeting speaker renaming/resetting, and neutralized `.md` + static-OFL Unicode `.pdf` exports (`Noto Sans` + `Noto Sans Devanagari`).
 - **Revocable sharing & verified hard delete:** 256-bit base64url `/shared/[token]` SSR read-only view, instant revocation, and transactional deletion across tables, FTS index, `secure_delete`, and WAL truncation.
 
 ---
@@ -21,7 +21,7 @@ Browser-based AI meeting notetaker built for **Escape Velocity Hackathon 2.0**.
 ## Tech Stack
 
 - **Frontend:** Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Web Audio `AudioWorklet`
-- **Backend:** Fastify 5, `@fastify/websocket`, SQLite (`better-sqlite3` + FTS5), `pdfkit`
+- **Backend:** Fastify 5, `@fastify/websocket`, SQLite (`better-sqlite3` + `FTS5` + `sqlite-vec` vector index), `pdfkit`
 - **Shared validation & utilities:** `@vinxa/shared` (`zod`)
 - **Testing & tooling:** Vitest, ESLint 9, Prettier, `tsx`
 
@@ -72,7 +72,20 @@ By default, `STT_PROVIDER=mock` and `LLM_PROVIDER=mock` require zero API keys.
 Set credentials in `.env` (never commit `.env`):
 
 - **Speech-to-Text (`STT_PROVIDER=deepgram`):** Set `STT_API_KEY=<your Deepgram key>`. Uses Deepgram `/v1/listen` (`nova-3`, 16 kHz linear16, diarization, interim results) plus optional post-recording batch diarization (`SPEAKER_REFINEMENT=auto|off`, default `auto`, using `diarize_model=v2` with automatic HTTP `400` fallback to `diarize=true`).
-- **Notes LLM (`LLM_PROVIDER=gemini | openai | anthropic`):** Set `LLM_API_KEY=<your key>`, set `LLM_MODEL=<model id from your provider's docs>`, and optionally override `LLM_ENDPOINT`. Used for structured notes, grounded Ask Q&A, and optional post-notes English transcript translation for non-English meetings (`hi` / `multi`, skipped automatically for English, mock, and Demo Mode).
+- **Local Small LLM & Embeddings (`LLM_PROVIDER=ollama`):** Run private notes generation, transcript translation, and Hybrid Vector RAG Q&A completely locally with Ollama (no API key needed):
+  ```powershell
+  ollama pull qwen2.5:3b
+  ollama pull nomic-embed-text
+  ```
+  Then set in `.env`:
+  ```env
+  LLM_PROVIDER=ollama
+  LLM_MODEL=qwen2.5:3b
+  OLLAMA_BASE_URL=http://127.0.0.1:11434
+  EMBEDDING_PROVIDER=auto
+  EMBEDDING_MODEL=nomic-embed-text
+  ```
+- **Cloud LLM (`LLM_PROVIDER=gemini | openai | anthropic`):** Set `LLM_API_KEY=<your key>`, set `LLM_MODEL=<model id from your provider's docs>`, and optionally override `LLM_ENDPOINT`. Used for structured notes, grounded Ask Q&A, and optional post-notes English transcript translation for non-English meetings (`hi` / `multi`, skipped automatically for English, mock, and Demo Mode).
 - **Credit & RAM safety caps:** `MAX_RECORDING_MINUTES` (default `120`, range `1`–`600`); for post-recording refinement (`SPEAKER_REFINEMENT=auto`), server processes hold 16 kHz mono PCM16 frames strictly in memory (**~1.9 MB/min**) up to `SPEAKER_REFINEMENT_MAX_MINUTES` (default `30`) per session and `SPEAKER_REFINEMENT_MAX_TOTAL_MB` (default `256`) globally, releasing memory immediately when refinement completes, skips, fails, or cancels.
 
 Before recording with real keys, smoke-check connectivity safely (prints `OK` or `FAIL (<errorClass>)` without leaking keys):

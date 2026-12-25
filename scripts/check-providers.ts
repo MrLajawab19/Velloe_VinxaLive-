@@ -6,6 +6,8 @@ import {
 import { z } from "zod";
 import { Writable } from "node:stream";
 import { findOverriddenEnvVars, loadEnv, type ServerEnv } from "../apps/server/src/env.js";
+import { createEmbeddingProvider } from "../apps/server/src/providers/factory.js";
+import { OllamaLlmProvider } from "../apps/server/src/providers/llm-ollama.js";
 import { scrubRecallSecrets } from "../apps/server/src/bot/recall-bot.js";
 import { BotLifecycleManager } from "../apps/server/src/bot/manager.js";
 import { buildWebhookIngressApp } from "../apps/server/src/bot/webhook-ingress.js";
@@ -111,6 +113,12 @@ function createDebugLlmProvider(env: ServerEnv, captured: CapturedLlmResponse[])
   switch (env.LLM_PROVIDER) {
     case "mock":
       return new MockLlmProvider();
+    case "ollama":
+      return new OllamaLlmProvider({
+        model: env.LLM_MODEL || undefined,
+        endpoint: env.LLM_ENDPOINT || env.OLLAMA_BASE_URL || undefined,
+        fetchFn: fetchWrapper,
+      });
     case "gemini":
       return new GeminiLlmProvider(config);
     case "openai":
@@ -666,6 +674,18 @@ async function runCheck(): Promise<number> {
     );
   }
 
+  if (env.EMBEDDING_PROVIDER === "ollama" || env.LLM_PROVIDER === "ollama") {
+    const emb = createEmbeddingProvider(env);
+    try {
+      const vecs = await emb.embed(["Vinxa Live vector check"]);
+      console.log(`Embedding (${emb.name} ${emb.model}): OK (dim=${vecs[0]?.length ?? 0})`);
+    } catch (err) {
+      const errorClass = err instanceof Error ? err.name : "Error";
+      console.log(`Embedding (${emb.name} ${emb.model}): FAIL (${errorClass})`);
+      hasFailure = true;
+    }
+  }
+
   return hasFailure ? 1 : 0;
 }
 
@@ -678,6 +698,11 @@ function createDebugLlmProviderFallback(env: ServerEnv): LlmProvider {
   switch (env.LLM_PROVIDER) {
     case "mock":
       return new MockLlmProvider();
+    case "ollama":
+      return new OllamaLlmProvider({
+        model: env.LLM_MODEL || undefined,
+        endpoint: env.LLM_ENDPOINT || env.OLLAMA_BASE_URL || undefined,
+      });
     case "gemini":
       return new GeminiLlmProvider(config);
     case "openai":

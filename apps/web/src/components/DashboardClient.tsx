@@ -2,11 +2,15 @@
 
 import {
   ApiErrorSchema,
+  type Folder,
+  FolderSchema,
   formatSpokenLanguageLabel,
   type HealthProviders,
   HealthResponseSchema,
+  ListFoldersResponseSchema,
   ListMeetingsResponseSchema,
   type Meeting,
+  MeetingDetailSchema,
   SearchResponseSchema,
   type SearchResultItem,
 } from "@vinxa/shared";
@@ -70,6 +74,14 @@ const DASHBOARD_SECTIONS = [
 export function DashboardClient() {
   const [health, setHealth] = useState<HealthState>({ status: "loading" });
   const [meetingsState, setMeetingsState] = useState<MeetingsState>({ status: "loading" });
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [selectedFolderFilter, setSelectedFolderFilter] = useState<"all" | "unfiled" | string>(
+    "all",
+  );
+  const [newFolderName, setNewFolderName] = useState("");
+  const [folderActionPending, setFolderActionPending] = useState(false);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const [movingMeetingId, setMovingMeetingId] = useState<string | null>(null);
   const [searchInput, setSearchInput] = useState("");
   const [searchState, setSearchState] = useState<SearchState>({ status: "idle" });
 
@@ -114,18 +126,24 @@ export function DashboardClient() {
       }
 
       try {
-        const res = await fetch(`${apiBase}/api/meetings`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!res.ok) {
+        const [meetingsRes, foldersRes] = await Promise.all([
+          fetch(`${apiBase}/api/meetings`, {
+            signal: controller.signal,
+            cache: "no-store",
+          }),
+          fetch(`${apiBase}/api/folders`, {
+            signal: controller.signal,
+            cache: "no-store",
+          }),
+        ]);
+        if (!meetingsRes.ok) {
           setMeetingsState({
             status: "error",
-            message: `Could not load meetings (status ${res.status})`,
+            message: `Could not load meetings (status ${meetingsRes.status})`,
           });
           return;
         }
-        const parsed = ListMeetingsResponseSchema.safeParse(await res.json());
+        const parsed = ListMeetingsResponseSchema.safeParse(await meetingsRes.json());
         if (!parsed.success) {
           setMeetingsState({
             status: "error",
@@ -134,6 +152,13 @@ export function DashboardClient() {
           return;
         }
         setMeetingsState({ status: "ready", meetings: parsed.data.meetings });
+
+        if (foldersRes.ok) {
+          const parsedFolders = ListFoldersResponseSchema.safeParse(await foldersRes.json());
+          if (parsedFolders.success) {
+            setFolders(parsedFolders.data.folders);
+          }
+        }
       } catch (err) {
         if (!controller.signal.aborted) {
           setMeetingsState({
@@ -223,6 +248,7 @@ export function DashboardClient() {
       return;
     }
     const targetId = deleteTarget.id;
+    const deletedFolderId = deleteTarget.folderId;
     setDeletePending(true);
     setDeleteError(null);
     try {
@@ -243,6 +269,13 @@ export function DashboardClient() {
           ? { status: "ready", meetings: prev.meetings.filter((m) => m.id !== targetId) }
           : prev,
       );
+      if (deletedFolderId) {
+        setFolders((prev) =>
+          prev.map((f) =>
+            f.id === deletedFolderId ? { ...f, meetingCount: Math.max(0, f.meetingCount - 1) } : f,
+          ),
+        );
+      }
       setSearchState((prev) =>
         prev.status === "ready"
           ? {
@@ -258,6 +291,136 @@ export function DashboardClient() {
       setDeletePending(false);
     }
   };
+
+  const refreshFoldersAndMeetings = async () => {
+    const apiBase = getApiBaseUrl();
+    const [mRes, fRes] = await Promise.all([
+      fetch(`${apiBase}/api/meetings`, { cache: "no-store" }),
+      fetch(`${apiBase}/api/folders`, { cache: "no-store" }),
+    ]);
+    if (mRes.ok) {
+      const pm = ListMeetingsResponseSchema.safeParse(await mRes.json());
+      if (pm.success) {
+        setMeetingsState({ status: "ready", meetings: pm.data.meetings });
+      }
+    }
+    if (fRes.ok) {
+      const pf = ListFoldersResponseSchema.safeParse(await fRes.json());
+      if (pf.success) {
+        setFolders(pf.data.folders);
+      }
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed || folderActionPending) {
+      return;
+    }
+    setFolderActionPending(true);
+    setFolderError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/folders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setFolderError(
+          errBody.success ? errBody.data.message : `Could not create folder (${res.status}).`,
+        );
+        return;
+      }
+      const parsed = FolderSchema.safeParse(await res.json());
+      if (parsed.success) {
+        setNewFolderName("");
+        await refreshFoldersAndMeetings();
+        setSelectedFolderFilter(parsed.data.id);
+      }
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : "Failed to create folder.");
+    } finally {
+      setFolderActionPending(false);
+    }
+  };
+
+  const handleDeleteFolder = async (folderIdToDelete: string) => {
+    if (folderActionPending) {
+      return;
+    }
+    setFolderActionPending(true);
+    setFolderError(null);
+    try {
+      const res = await fetch(
+        `${getApiBaseUrl()}/api/folders/${encodeURIComponent(folderIdToDelete)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setFolderError(
+          errBody.success ? errBody.data.message : `Could not delete folder (${res.status}).`,
+        );
+        return;
+      }
+      if (selectedFolderFilter === folderIdToDelete) {
+        setSelectedFolderFilter("all");
+      }
+      await refreshFoldersAndMeetings();
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : "Failed to delete folder.");
+    } finally {
+      setFolderActionPending(false);
+    }
+  };
+
+  const handleMoveMeetingFolder = async (meetingId: string, nextFolderId: string | null) => {
+    if (movingMeetingId) {
+      return;
+    }
+    setMovingMeetingId(meetingId);
+    setFolderError(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/meetings/${encodeURIComponent(meetingId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folderId: nextFolderId }),
+      });
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setFolderError(
+          errBody.success ? errBody.data.message : `Could not move meeting (${res.status}).`,
+        );
+        return;
+      }
+      const parsed = MeetingDetailSchema.safeParse(await res.json());
+      if (parsed.success) {
+        await refreshFoldersAndMeetings();
+      }
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : "Failed to move meeting to folder.");
+    } finally {
+      setMovingMeetingId(null);
+    }
+  };
+
+  const activeFolder =
+    selectedFolderFilter !== "all" && selectedFolderFilter !== "unfiled"
+      ? (folders.find((f) => f.id === selectedFolderFilter) ?? null)
+      : null;
+
+  const filteredMeetings =
+    meetingsState.status === "ready"
+      ? meetingsState.meetings.filter((m) => {
+          if (selectedFolderFilter === "all") {
+            return true;
+          }
+          if (selectedFolderFilter === "unfiled") {
+            return m.folderId === null;
+          }
+          return m.folderId === selectedFolderFilter;
+        })
+      : [];
 
   const showingSearchResults = searchInput.trim().length >= 2;
   const searchLiveAnnouncement =
@@ -364,6 +527,109 @@ export function DashboardClient() {
           </p>
         </div>
 
+        <div
+          aria-label="Meeting folders"
+          className="rounded-lg border border-slate-200 bg-slate-50 p-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+              Folders
+            </span>
+            <div className="flex items-center gap-2">
+              <label htmlFor="new-folder-name" className="sr-only">
+                New folder name
+              </label>
+              <input
+                id="new-folder-name"
+                type="text"
+                maxLength={80}
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleCreateFolder();
+                  }
+                }}
+                placeholder="New folder name..."
+                className="w-40 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none sm:w-48"
+              />
+              <button
+                type="button"
+                disabled={folderActionPending || newFolderName.trim().length === 0}
+                onClick={() => void handleCreateFolder()}
+                className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                + New folder
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedFolderFilter("all")}
+              className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                selectedFolderFilter === "all"
+                  ? "bg-slate-900 text-white"
+                  : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              All meetings ({meetingsState.status === "ready" ? meetingsState.meetings.length : 0})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedFolderFilter("unfiled")}
+              className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                selectedFolderFilter === "unfiled"
+                  ? "bg-slate-900 text-white"
+                  : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              Unfiled (
+              {meetingsState.status === "ready"
+                ? meetingsState.meetings.filter((m) => m.folderId === null).length
+                : 0}
+              )
+            </button>
+            {folders.map((folder) => {
+              const active = selectedFolderFilter === folder.id;
+              return (
+                <div key={folder.id} className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderFilter(folder.id)}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                      active
+                        ? "bg-sky-700 text-white"
+                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    {folder.name} ({folder.meetingCount})
+                  </button>
+                  {active && (
+                    <button
+                      type="button"
+                      disabled={folderActionPending}
+                      aria-label={`Delete folder ${folder.name}`}
+                      onClick={() => void handleDeleteFolder(folder.id)}
+                      className="rounded-full border border-red-200 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                      title="Delete folder (keeps all meetings as Unfiled)"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {folderError && (
+            <p role="alert" className="mt-2 text-xs font-medium text-red-700">
+              {folderError}
+            </p>
+          )}
+        </div>
+
         <div aria-label="Meeting search">
           <label htmlFor="meeting-search" className="block text-sm font-semibold text-slate-900">
             Search meetings
@@ -465,7 +731,13 @@ export function DashboardClient() {
           </div>
         ) : (
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Recent meetings</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              {activeFolder
+                ? `Meetings in "${activeFolder.name}"`
+                : selectedFolderFilter === "unfiled"
+                  ? "Unfiled meetings"
+                  : "Recent meetings"}
+            </h2>
 
             {meetingsState.status === "loading" && (
               <p className="mt-3 text-sm text-slate-600">Loading meetings...</p>
@@ -480,15 +752,19 @@ export function DashboardClient() {
               </div>
             )}
 
-            {meetingsState.status === "ready" && meetingsState.meetings.length === 0 && (
+            {meetingsState.status === "ready" && filteredMeetings.length === 0 && (
               <div className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-600">
-                No meetings recorded yet. Click &ldquo;Start recording&rdquo; to begin.
+                {activeFolder
+                  ? `No meetings in "${activeFolder.name}" yet. Assign a meeting using its Folder dropdown below.`
+                  : selectedFolderFilter === "unfiled"
+                    ? "No unfiled meetings."
+                    : 'No meetings recorded yet. Click "Start recording" to begin.'}
               </div>
             )}
 
-            {meetingsState.status === "ready" && meetingsState.meetings.length > 0 && (
+            {meetingsState.status === "ready" && filteredMeetings.length > 0 && (
               <ul className="mt-3 space-y-3">
-                {meetingsState.meetings.map((meeting) => {
+                {filteredMeetings.map((meeting) => {
                   const badge = getHomeStatusBadge(meeting.status, meeting.speakerRefinement);
                   return (
                     <li
@@ -506,12 +782,34 @@ export function DashboardClient() {
                           {new Date(meeting.startedAt).toLocaleString()} &middot;{" "}
                           {formatMeetingSourceDisplay(meeting.source, meeting.isDemo)} &middot;{" "}
                           {formatSpokenLanguageLabel(meeting.language)}
+                          {meeting.folderName ? ` · Folder: ${meeting.folderName}` : ""}
                           {meeting.durationMs !== null
                             ? ` · ${formatDurationHuman(meeting.durationMs)}`
                             : ""}
                         </p>
                       </Link>
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        {folders.length > 0 && (
+                          <select
+                            aria-label={`Folder for ${meeting.title}`}
+                            disabled={movingMeetingId === meeting.id}
+                            value={meeting.folderId ?? ""}
+                            onChange={(e) =>
+                              void handleMoveMeetingFolder(
+                                meeting.id,
+                                e.target.value ? e.target.value : null,
+                              )
+                            }
+                            className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                          >
+                            <option value="">Unfiled</option>
+                            {folders.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         {meeting.isDemo && (
                           <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900">
                             Demo (simulated)
@@ -544,7 +842,17 @@ export function DashboardClient() {
       </section>
 
       <div id="ask" className="mt-6 scroll-mt-6">
-        <AskPanel scopeTitle="Ask your meetings" headingId="ask-heading" enableHistory />
+        <AskPanel
+          scopeTitle={activeFolder ? `Ask folder: ${activeFolder.name}` : "Ask your meetings"}
+          headingId="ask-heading"
+          folderId={activeFolder?.id}
+          placeholder={
+            activeFolder
+              ? `Ask anything across all meetings in "${activeFolder.name}"...`
+              : "Ask a question across all saved meetings (or click a Folder above to scope)..."
+          }
+          enableHistory
+        />
       </div>
 
       <section

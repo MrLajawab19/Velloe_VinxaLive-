@@ -14,6 +14,7 @@ import {
   LlmModelNotFoundError,
   LlmResponseError,
 } from "../providers/llm-http.js";
+import type { RagIndexManager } from "../rag/indexer.js";
 import {
   buildTranslationPrompts,
   TRANSLATION_BATCH_MAX_CHARS,
@@ -343,6 +344,7 @@ export async function translateMeetingSegments(
 export interface TranslationJobManagerOptions {
   repo: MeetingRepository;
   getLlmProvider: (meeting: Pick<Meeting, "isDemo">) => LlmProvider;
+  ragIndexManager?: RagIndexManager;
   isDbOpen: () => boolean;
   logger?: TranslationLogger;
   maxConcurrency?: number;
@@ -477,6 +479,9 @@ export class TranslationJobManager {
       }
 
       const applyRes = this.options.repo.applyTranslatedSegments(meetingId, result.updates);
+      if (applyRes.outcome === "done") {
+        this.options.ragIndexManager?.enqueue(meetingId);
+      }
       this.options.logger?.info(
         {
           meetingId,
