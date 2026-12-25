@@ -1,15 +1,19 @@
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
-import type { HealthResponse, SpokenLanguage } from "@vinxa/shared";
+import type { BotCapabilitiesResponse, HealthResponse, SpokenLanguage } from "@vinxa/shared";
 import type Database from "better-sqlite3";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest } from "fastify";
+import { BotLifecycleManager } from "./bot/manager.js";
+import { MockBotProvider } from "./bot/mock-bot.js";
+import { getBotLanguageCapabilities, type MeetingBotProvider } from "./bot/types.js";
 import { openDatabase } from "./db/connection.js";
 import { createMeetingRepository } from "./db/repository.js";
 import type { ServerEnv } from "./env.js";
 import { NotesJobManager } from "./notes/pipeline.js";
 import type { SpeakerRefinementClient } from "./providers/deepgram-refinement.js";
 import {
+  createRealBotProvider,
   createResolveProviders,
   createSpeakerRefinementClient,
   type ResolveProvidersFn,
@@ -33,6 +37,16 @@ export interface BuildAppOptions {
   createSttProvider?: (env: ServerEnv) => SttProvider;
   createLlmProvider?: (env: ServerEnv) => LlmProvider;
   createRefinementClient?: (env: ServerEnv) => SpeakerRefinementClient | null;
+  createBotProvider?: (env: ServerEnv) => MeetingBotProvider | null;
+  mockBotProvider?: MockBotProvider;
+  botManager?: BotLifecycleManager;
+  mockStepDelayMs?: number;
+  botPollIntervalMs?: number;
+  botRateLimitMax?: number;
+  botNow?: () => number;
+  botMaxReconcileRetries?: number;
+  botReconcileRetryDelayMs?: number;
+  startBotPolling?: boolean;
   notesManager?: NotesJobManager;
   refinementManager?: SpeakerRefinementManager;
   translationManager?: TranslationJobManager;
@@ -55,6 +69,15 @@ export interface BuildAppOptions {
   askNow?: () => number;
   askRateLimitMax?: number;
   askAttemptTimeoutMs?: number;
+}
+
+const appBotManagers = new WeakMap<FastifyInstance, BotLifecycleManager>();
+
+/**
+ * Returns the BotLifecycleManager bound to a Fastify app instance created by buildApp.
+ */
+export function getAppBotManager(app: FastifyInstance): BotLifecycleManager | undefined {
+  return appBotManagers.get(app);
 }
 
 /**
@@ -130,6 +153,44 @@ export async function buildApp(
       maxConcurrency: options.notesMaxConcurrency,
     });
 
+  const realBotProvider = options.createBotProvider
+    ? options.createBotProvider(env)
+    : createRealBotProvider(env);
+  const realtimeWebhookUrl = env.PUBLIC_WEBHOOK_URL.trim()
+    ? `${env.PUBLIC_WEBHOOK_URL.replace(/\/+$/, "")}/api/webhooks/recall`
+    : null;
+
+  const botManager =
+    options.botManager ??
+    new BotLifecycleManager({
+      repo,
+      notesManager,
+      getRealBotProvider: () => realBotProvider,
+      mockBotProvider: options.mockBotProvider,
+      isDbOpen: () => db.open,
+      logger: app.log,
+      botName: env.BOT_NAME,
+      realtimeWebhookUrl,
+      waitingRoomTimeoutSec: env.BOT_WAITING_ROOM_TIMEOUT_SEC,
+      nooneJoinedTimeoutSec: env.BOT_NOONE_JOINED_TIMEOUT_SEC,
+      inactivityTimeoutSec: env.BOT_INACTIVITY_TIMEOUT_SEC,
+      autoDeleteMedia: env.BOT_AUTO_DELETE_MEDIA,
+      maxRecordingMs: options.maxRecordingMs ?? env.MAX_RECORDING_MINUTES * 60 * 1000,
+      pollIntervalMs: options.botPollIntervalMs,
+      mockStepDelayMs: options.mockStepDelayMs,
+      maxReconcileRetries: options.botMaxReconcileRetries,
+      reconcileRetryDelayMs: options.botReconcileRetryDelayMs,
+    });
+  appBotManagers.set(app, botManager);
+
+  const getBotCapabilities = (): BotCapabilitiesResponse =>
+    getBotLanguageCapabilities({
+      botProvider: realBotProvider ? "recall" : "mock",
+      recallTranscriptionProvider: env.RECALL_TRANSCRIPTION_PROVIDER,
+      realtimeWebhooksEnabled: Boolean(realtimeWebhookUrl),
+      activeRealBotsCount: repo.countActiveRealBots(),
+    });
+
   const getRefinementClient = (meeting: { isDemo: boolean }): SpeakerRefinementClient | null => {
     if (meeting.isDemo || env.SPEAKER_REFINEMENT === "off") {
       return null;
@@ -194,9 +255,13 @@ export async function buildApp(
 
   await app.register(websocket);
 
-  if (recovery.recoveredCount > 0) {
+  if (recovery.recoveredCount > 0 || recovery.activeBotMeetingIds.length > 0) {
     app.log.info(
-      { recoveredCount: recovery.recoveredCount, queuedNotes: recovery.notesPendingIds.length },
+      {
+        recoveredCount: recovery.recoveredCount,
+        queuedNotes: recovery.notesPendingIds.length,
+        activeBotMeetings: recovery.activeBotMeetingIds.length,
+      },
       "Recovered stale meetings from previous server run",
     );
   }
@@ -205,6 +270,13 @@ export async function buildApp(
     for (const meetingId of recovery.notesPendingIds) {
       notesManager.enqueue(meetingId);
     }
+    if (recovery.activeBotMeetingIds.length > 0) {
+      void botManager.reconcileOnStartup(recovery.activeBotMeetingIds);
+    }
+  }
+
+  if ((options.startBotPolling ?? true) && realBotProvider !== null) {
+    botManager.startBackgroundPolling();
   }
 
   app.get("/api/health", async (): Promise<HealthResponse> => {
@@ -213,6 +285,7 @@ export async function buildApp(
       providers: {
         stt: env.STT_PROVIDER,
         llm: env.LLM_PROVIDER,
+        ...(realBotProvider ? { bot: realBotProvider.name } : {}),
       },
     };
   });
@@ -221,9 +294,14 @@ export async function buildApp(
 
   registerMeetingRoutes(app, repo, {
     publicBaseUrl: env.PUBLIC_BASE_URL,
+    webOrigin: env.WEB_ORIGIN,
     notesManager,
     refinementManager,
     translationManager,
+    botManager,
+    getBotCapabilities,
+    botNow: options.botNow,
+    botRateLimitMax: options.botRateLimitMax ?? env.BOT_RATE_LIMIT_PER_MIN,
     getLlmProvider: (meeting) => resolveProviders(meeting).llm(),
     translateNow: options.translateNow,
     translateRateLimitMax: options.translateRateLimitMax,
@@ -249,9 +327,10 @@ export async function buildApp(
   });
   isStreamActive = streamHandle.isStreamActive;
 
-  // Wait for active WS finalizations, abort/drain refinement, notes, and translation jobs up to 10s,
+  // Wait for active WS finalizations, bot workers, refinement, notes, and translation jobs,
   // and only then close SQLite.
   app.addHook("onClose", async () => {
+    await botManager.shutdown(5_000);
     await refinementManager.shutdown(10_000);
     await notesManager.shutdown(10_000);
     await translationManager.shutdown(10_000);

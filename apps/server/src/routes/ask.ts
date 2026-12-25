@@ -1,4 +1,4 @@
-import { AskRequestBodySchema, ChatQuerySchema } from "@vinxa/shared";
+import { AskRequestBodySchema, ChatQuerySchema, isBotMeetingUnfinished } from "@vinxa/shared";
 import type { FastifyInstance } from "fastify";
 import type { ZodError } from "zod";
 import {
@@ -67,12 +67,12 @@ export function registerAskRoutes(
           "Ask is not available for demo meetings",
         );
       }
-      if (meeting.status === "recording") {
+      if (meeting.status === "recording" || isBotMeetingUnfinished(meeting)) {
         return sendApiError(
           reply,
           409,
           "meeting_recording",
-          "Finish recording before asking questions about this meeting",
+          "Wait until recording and final transcript processing finish before asking questions about this meeting",
         );
       }
     }

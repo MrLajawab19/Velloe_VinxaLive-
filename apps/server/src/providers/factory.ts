@@ -1,4 +1,6 @@
 import type { Meeting } from "@vinxa/shared";
+import type { MeetingBotProvider } from "../bot/types.js";
+import { RecallBotProvider } from "../bot/recall-bot.js";
 import type { ServerEnv } from "../env.js";
 import { DeepgramRefinementClient, type SpeakerRefinementClient } from "./deepgram-refinement.js";
 import { DeepgramSttProvider } from "./deepgram-stt.js";
@@ -125,4 +127,23 @@ export function createLlmProvider(
         `LLM provider "${env.LLM_PROVIDER}" is not implemented yet. Use LLM_PROVIDER=mock, gemini, openai, or anthropic.`,
       );
   }
+}
+
+/**
+ * Selects the configured real meeting bot provider when BOT_PROVIDER=recall, or returns null in mock mode.
+ */
+export function createRealBotProvider(
+  env: Pick<
+    ServerEnv,
+    "BOT_PROVIDER" | "RECALL_API_KEY" | "RECALL_REGION" | "RECALL_TRANSCRIPTION_PROVIDER"
+  >,
+): MeetingBotProvider | null {
+  if (env.BOT_PROVIDER !== "recall") {
+    return null;
+  }
+  return new RecallBotProvider({
+    apiKey: env.RECALL_API_KEY,
+    region: env.RECALL_REGION,
+    transcriptionProvider: env.RECALL_TRANSCRIPTION_PROVIDER,
+  });
 }

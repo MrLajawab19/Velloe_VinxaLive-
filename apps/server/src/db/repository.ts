@@ -6,12 +6,21 @@ import {
   type AskMode,
   AskModeSchema,
   type AskSource,
+  type BotMediaDeletionStatus,
+  BotMediaDeletionStatusSchema,
+  type BotProvider,
+  BotProviderSchema,
+  type BotStatus,
+  BotStatusSchema,
+  type BotTranscriptStatus,
+  BotTranscriptStatusSchema,
   type ChatMessage,
   ChatRoleSchema,
   type DecisionRecord,
   formatTranscriptLine,
   type Meeting,
   type MeetingDetail,
+  type MeetingParticipant,
   type MeetingSegment,
   type MeetingSource,
   type MeetingStatus,
@@ -58,6 +67,13 @@ interface RawMeetingRow {
   last_notes_error: string | null;
   speaker_refinement: string | null;
   translation_status?: string | null;
+  bot_provider?: string | null;
+  bot_id?: string | null;
+  bot_status?: string | null;
+  bot_error_code?: string | null;
+  bot_transcript_status?: string | null;
+  bot_media_deletion_status?: string | null;
+  bot_realtime_mode?: number;
   share_token: string | null;
   audio_path: string | null;
   created_at: string;
@@ -68,10 +84,23 @@ interface RawSegmentRow {
   meeting_id: string;
   idx: number;
   speaker: string;
+  participant_id?: string | null;
+  provider_event_key?: string | null;
   start_ms: number;
   end_ms: number;
   text: string;
   text_en?: string | null;
+}
+
+interface RawParticipantRow {
+  id: string;
+  meeting_id: string;
+  platform_participant_id: string;
+  speaker_key: string;
+  display_name: string | null;
+  is_host: number;
+  joined_at: string | null;
+  left_at: string | null;
 }
 
 interface RawDecisionRow {
@@ -120,6 +149,8 @@ export interface InsertSegmentInput {
   meetingId: string;
   idx: number;
   speaker: string;
+  participantId?: string | null;
+  providerEventKey?: string | null;
   startMs: number;
   endMs: number;
   text: string;
@@ -160,6 +191,16 @@ function mapMeetingRow(row: RawMeetingRow): Meeting {
     translationStatus: row.translation_status
       ? TranslationStatusSchema.parse(row.translation_status)
       : null,
+    botProvider: row.bot_provider ? BotProviderSchema.parse(row.bot_provider) : null,
+    botStatus: row.bot_status ? BotStatusSchema.parse(row.bot_status) : null,
+    botErrorCode: row.bot_error_code ?? null,
+    botTranscriptStatus: row.bot_transcript_status
+      ? BotTranscriptStatusSchema.parse(row.bot_transcript_status)
+      : null,
+    botMediaDeletionStatus: row.bot_media_deletion_status
+      ? BotMediaDeletionStatusSchema.parse(row.bot_media_deletion_status)
+      : null,
+    botRealtimeMode: row.bot_realtime_mode === 1,
     shareToken: row.share_token,
     audioPath: row.audio_path,
     createdAt: row.created_at,
@@ -172,11 +213,82 @@ function mapSegmentRow(row: RawSegmentRow): MeetingSegment {
     meetingId: row.meeting_id,
     idx: row.idx,
     speaker: row.speaker,
+    participantId: row.participant_id ?? null,
     startMs: row.start_ms,
     endMs: row.end_ms,
     text: row.text,
     textEn: row.text_en ?? null,
   };
+}
+
+function mapParticipantRow(row: RawParticipantRow): MeetingParticipant {
+  return {
+    id: row.id,
+    meetingId: row.meeting_id,
+    platformParticipantId: row.platform_participant_id,
+    speakerKey: row.speaker_key,
+    displayName: row.display_name ?? null,
+    isHost: row.is_host === 1,
+    joinedAt: row.joined_at ?? null,
+    leftAt: row.left_at ?? null,
+  };
+}
+
+/**
+ * Resolves display names per "Speaker N" key with manual overrides always winning,
+ * duplicate participant display names disambiguated cleanly, and missing names marked unidentified.
+ */
+export function resolveEffectiveSpeakerNames(
+  participants: readonly Pick<MeetingParticipant, "speakerKey" | "displayName">[],
+  manualOverrides: ReadonlyMap<string, string>,
+): SpeakerNameMap {
+  const effective: SpeakerNameMap = {};
+  const autoNameCounts = new Map<string, number>();
+
+  for (const participant of participants) {
+    if (manualOverrides.has(participant.speakerKey)) {
+      continue;
+    }
+    const clean = participant.displayName?.trim();
+    if (clean) {
+      const lower = clean.toLowerCase();
+      autoNameCounts.set(lower, (autoNameCounts.get(lower) ?? 0) + 1);
+    }
+  }
+
+  for (const participant of participants) {
+    if (manualOverrides.has(participant.speakerKey)) {
+      continue;
+    }
+    const clean = participant.displayName?.trim();
+    let label: string;
+    if (!clean) {
+      label = `Unidentified (${participant.speakerKey})`;
+    } else if ((autoNameCounts.get(clean.toLowerCase()) ?? 0) > 1) {
+      label = `${clean} (${participant.speakerKey})`;
+    } else {
+      label = clean;
+    }
+    Object.defineProperty(effective, participant.speakerKey, {
+      value: label,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  for (const [speakerKey, displayName] of manualOverrides.entries()) {
+    if (SPEAKER_KEY_REGEX.test(speakerKey)) {
+      Object.defineProperty(effective, speakerKey, {
+        value: displayName,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+
+  return effective;
 }
 
 function mapDecisionRow(row: RawDecisionRow): DecisionRecord {
@@ -308,6 +420,90 @@ export type ApplyTranslatedSegmentsResult =
 export interface StaleRecoveryResult {
   recoveredCount: number;
   notesPendingIds: string[];
+  activeBotMeetingIds: string[];
+}
+
+export interface ReserveBotMeetingInput {
+  id?: string;
+  language: string;
+  notesLanguage?: NotesLanguage;
+  isDemo?: boolean;
+  botProvider: BotProvider;
+  botRealtimeMode: boolean;
+  maxActiveRealBots?: number;
+  title?: string;
+}
+
+export type ReserveBotMeetingResult =
+  { outcome: "reserved"; meeting: Meeting } | { outcome: "limit_reached"; activeCount: number };
+
+export interface UpsertParticipantInput {
+  platformParticipantId: string;
+  displayName?: string | null;
+  isHost?: boolean;
+  joinedAt?: string | null;
+  leftAt?: string | null;
+  clearLeftAt?: boolean;
+}
+
+export interface AppendBotSegmentInput {
+  meetingId: string;
+  platformParticipantId?: string | null;
+  displayName?: string | null;
+  isHost?: boolean;
+  text: string;
+  startMs: number;
+  endMs: number;
+  providerEventKey: string;
+}
+
+export interface AuthoritativeBotSegment {
+  platformParticipantId?: string | null;
+  displayName?: string | null;
+  isHost?: boolean;
+  text: string;
+  startMs: number;
+  endMs: number;
+  providerEventKey: string;
+}
+
+export interface ReconcileBotTranscriptInput {
+  meetingId: string;
+  participants?: readonly UpsertParticipantInput[];
+  authoritativeSegments?: readonly AuthoritativeBotSegment[];
+  durationMs: number;
+  endedAt: string;
+  incomplete?: boolean;
+  errorCode?: string | null;
+}
+
+export type ReconcileBotTranscriptResult =
+  | { outcome: "reconciled"; shouldEnqueueNotes: boolean; segmentCount: number }
+  | { outcome: "already_done" }
+  | { outcome: "missing" };
+
+export interface UpdateBotStatusInput {
+  botStatus: BotStatus;
+  botErrorCode?: string | null;
+  botTranscriptStatus?: BotTranscriptStatus;
+  endedAt?: string | null;
+  durationMs?: number | null;
+}
+
+export interface InternalBotMeetingInfo {
+  id: string;
+  botId: string | null;
+  botProvider: BotProvider | null;
+  botStatus: BotStatus | null;
+  botTranscriptStatus: BotTranscriptStatus | null;
+  botMediaDeletionStatus: BotMediaDeletionStatus | null;
+  botRealtimeMode: boolean;
+  isDemo: boolean;
+  status: MeetingStatus;
+  language: string;
+  notesLanguage: NotesLanguage;
+  startedAt: string;
+  summary: string | null;
 }
 
 export interface SaveChatPairInput {
@@ -352,6 +548,20 @@ export interface MeetingRepository {
   listChatHistory(meetingId?: string): ChatMessage[] | null;
   clearChatHistory(meetingId?: string): boolean | null;
   hardDeleteMeeting(meetingId: string): Promise<boolean>;
+  countActiveRealBots(): number;
+  reserveBotMeeting(input: ReserveBotMeetingInput): ReserveBotMeetingResult;
+  attachRemoteBotId(meetingId: string, botId: string, botStatus?: BotStatus): boolean;
+  markBotCreateFailure(meetingId: string, errorCode: string): boolean;
+  getInternalBotInfo(meetingId: string): InternalBotMeetingInfo | null;
+  getMeetingIdByBotId(botId: string): string | null;
+  listActiveBotMeetings(): InternalBotMeetingInfo[];
+  listPendingMediaDeletionMeetings(): InternalBotMeetingInfo[];
+  recordWebhookEventIfNew(eventId: string, botId: string | null, eventType: string): boolean;
+  upsertBotParticipant(meetingId: string, input: UpsertParticipantInput): MeetingParticipant | null;
+  appendBotTranscriptSegment(input: AppendBotSegmentInput): MeetingSegment | null;
+  updateBotStatus(meetingId: string, input: UpdateBotStatusInput): boolean;
+  setBotMediaDeletionStatus(meetingId: string, status: BotMediaDeletionStatus): boolean;
+  reconcileBotFinalTranscript(input: ReconcileBotTranscriptInput): ReconcileBotTranscriptResult;
 }
 
 /**
@@ -399,6 +609,142 @@ export function createMeetingRepository(
 
   const stmtGetDistinctSpeakers = db.prepare(`
     SELECT DISTINCT speaker FROM segments WHERE meeting_id = ?
+    UNION
+    SELECT DISTINCT speaker_key AS speaker FROM meeting_participants WHERE meeting_id = ?
+  `);
+
+  const stmtGetParticipants = db.prepare(`
+    SELECT * FROM meeting_participants WHERE meeting_id = ? ORDER BY rowid ASC
+  `);
+
+  const stmtGetParticipantByPlatformId = db.prepare(`
+    SELECT * FROM meeting_participants WHERE meeting_id = ? AND platform_participant_id = ?
+  `);
+
+  const stmtInsertParticipant = db.prepare(`
+    INSERT INTO meeting_participants (
+      id, meeting_id, platform_participant_id, speaker_key, display_name, is_host, joined_at, left_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const stmtUpdateParticipant = db.prepare(`
+    UPDATE meeting_participants
+    SET display_name = ?, is_host = ?, joined_at = ?, left_at = ?
+    WHERE id = ?
+  `);
+
+  const stmtRecordWebhookEvent = db.prepare(`
+    INSERT OR IGNORE INTO bot_webhook_events (event_id, bot_id, event_type, received_at)
+    VALUES (?, ?, ?, ?)
+  `);
+
+  const stmtCountActiveRealBots = db.prepare(`
+    SELECT COUNT(*) AS cnt
+    FROM meetings
+    WHERE bot_provider = 'recall'
+      AND bot_status IN (
+        'queued',
+        'joining',
+        'in_waiting_room',
+        'in_call_not_recording',
+        'recording',
+        'call_ended',
+        'transcript_processing'
+      )
+  `);
+
+  const stmtInsertBotMeeting = db.prepare(`
+    INSERT INTO meetings (
+      id, title, status, source, is_demo, language, notes_language,
+      consent_at, started_at, ended_at, duration_ms,
+      summary, share_token, audio_path, created_at,
+      speaker_refinement, bot_provider, bot_id, bot_status,
+      bot_error_code, bot_transcript_status, bot_media_deletion_status, bot_realtime_mode
+    ) VALUES (
+      @id, @title, @status, 'google_meet_bot', @is_demo, @language, @notes_language,
+      @consent_at, @started_at, NULL, NULL,
+      NULL, NULL, NULL, @created_at,
+      'skipped', @bot_provider, NULL, 'queued',
+      NULL, 'pending', @bot_media_deletion_status, @bot_realtime_mode
+    )
+  `);
+
+  const stmtAttachRemoteBotId = db.prepare(`
+    UPDATE meetings SET bot_id = ?, bot_status = ? WHERE id = ?
+  `);
+
+  const stmtMarkBotCreateFailure = db.prepare(`
+    UPDATE meetings
+    SET status = 'done',
+        bot_status = 'failed',
+        bot_error_code = ?,
+        bot_transcript_status = 'failed',
+        bot_media_deletion_status = 'not_applicable'
+    WHERE id = ?
+  `);
+
+  const stmtGetMeetingByBotId = db.prepare(`
+    SELECT * FROM meetings WHERE bot_id = ?
+  `);
+
+  const stmtListActiveBotMeetings = db.prepare(`
+    SELECT * FROM meetings
+    WHERE source = 'google_meet_bot'
+      AND bot_status IN (
+        'queued',
+        'joining',
+        'in_waiting_room',
+        'in_call_not_recording',
+        'recording',
+        'call_ended',
+        'transcript_processing'
+      )
+  `);
+
+  const stmtListPendingMediaDeletions = db.prepare(`
+    SELECT * FROM meetings
+    WHERE bot_provider = 'recall'
+      AND bot_id IS NOT NULL
+      AND bot_status IN ('done', 'failed')
+      AND bot_media_deletion_status IN ('pending', 'failed')
+  `);
+
+  const stmtUpdateBotStatus = db.prepare(`
+    UPDATE meetings
+    SET bot_status = ?,
+        bot_error_code = COALESCE(?, bot_error_code),
+        bot_transcript_status = COALESCE(?, bot_transcript_status),
+        ended_at = COALESCE(?, ended_at),
+        duration_ms = COALESCE(?, duration_ms)
+    WHERE id = ?
+  `);
+
+  const stmtSetBotMediaDeletionStatus = db.prepare(`
+    UPDATE meetings SET bot_media_deletion_status = ? WHERE id = ?
+  `);
+
+  const stmtFindSegmentByProviderKey = db.prepare(`
+    SELECT * FROM segments WHERE meeting_id = ? AND provider_event_key = ? LIMIT 1
+  `);
+
+  const stmtMaxSegmentIdx = db.prepare(`
+    SELECT COALESCE(MAX(idx), -1) AS max_idx FROM segments WHERE meeting_id = ?
+  `);
+
+  const stmtDeleteSegmentsByMeeting = db.prepare(`
+    DELETE FROM segments WHERE meeting_id = ?
+  `);
+
+  const stmtFinalizeReconciledBotMeeting = db.prepare(`
+    UPDATE meetings
+    SET ended_at = ?,
+        duration_ms = ?,
+        status = ?,
+        speaker_refinement = 'skipped',
+        bot_status = 'done',
+        bot_transcript_status = ?,
+        bot_error_code = COALESCE(?, bot_error_code)
+    WHERE id = ?
   `);
 
   const stmtUpdateTitle = db.prepare(`
@@ -416,8 +762,8 @@ export function createMeetingRepository(
   `);
 
   const stmtInsertSegment = db.prepare(`
-    INSERT INTO segments (id, meeting_id, idx, speaker, start_ms, end_ms, text)
-    VALUES (@id, @meeting_id, @idx, @speaker, @start_ms, @end_ms, @text)
+    INSERT INTO segments (id, meeting_id, idx, speaker, participant_id, provider_event_key, start_ms, end_ms, text)
+    VALUES (@id, @meeting_id, @idx, @speaker, @participant_id, @provider_event_key, @start_ms, @end_ms, @text)
   `);
 
   const stmtUpdateNotesFields = db.prepare(`
@@ -477,6 +823,7 @@ export function createMeetingRepository(
     WHERE search_idx MATCH ?
       AND m.is_demo = 0
       AND m.status != 'recording'
+      AND NOT (m.source = 'google_meet_bot' AND (m.bot_status IS NULL OR m.bot_status NOT IN ('done', 'failed')))
     ORDER BY bm25(search_idx, 0.0, 10.0, 4.0, 1.0, 3.0, 3.0) ASC, m.created_at DESC
     LIMIT ?
   `);
@@ -677,12 +1024,136 @@ export function createMeetingRepository(
   `);
 
   const stmtFindStaleMeetings = db.prepare(`
-    SELECT id, status, started_at, ended_at, summary, speaker_refinement FROM meetings WHERE status IN ('recording', 'finalizing')
+    SELECT id, status, source, bot_provider, bot_id, bot_status, started_at, ended_at, summary, speaker_refinement
+    FROM meetings
+    WHERE status IN ('recording', 'finalizing')
+       OR (source = 'google_meet_bot' AND bot_status IS NOT NULL AND bot_status NOT IN ('done', 'failed'))
   `);
 
   const stmtGetSegmentSummary = db.prepare(`
     SELECT COUNT(*) AS seg_count, MAX(end_ms) AS max_end_ms FROM segments WHERE meeting_id = ?
   `);
+
+  function loadManualSpeakerOverrides(meetingId: string): Map<string, string> {
+    const manual = new Map<string, string>();
+    const speakerRows = stmtGetSpeakerNames.all(meetingId) as RawSpeakerNameRow[];
+    for (const entry of speakerRows) {
+      if (SPEAKER_KEY_REGEX.test(entry.speaker)) {
+        manual.set(entry.speaker, entry.display_name);
+      }
+    }
+    return manual;
+  }
+
+  function loadEffectiveSpeakerMap(meetingId: string): {
+    participants: MeetingParticipant[];
+    manualOverrides: Map<string, string>;
+    speakerNames: SpeakerNameMap;
+  } {
+    const participants = (stmtGetParticipants.all(meetingId) as RawParticipantRow[]).map(
+      mapParticipantRow,
+    );
+    const manualOverrides = loadManualSpeakerOverrides(meetingId);
+    const speakerNames = resolveEffectiveSpeakerNames(participants, manualOverrides);
+    return { participants, manualOverrides, speakerNames };
+  }
+
+  function allocateNextSpeakerKey(meetingId: string): string {
+    const rows = stmtGetDistinctSpeakers.all(meetingId, meetingId) as Array<{ speaker: string }>;
+    let maxNum = 0;
+    for (const row of rows) {
+      const match = /^Speaker (\d+)$/.exec(row.speaker);
+      if (match?.[1]) {
+        const num = Number.parseInt(match[1], 10);
+        if (Number.isFinite(num) && num > maxNum) {
+          maxNum = num;
+        }
+      }
+    }
+    return `Speaker ${maxNum + 1}`;
+  }
+
+  function upsertParticipantInternal(
+    meetingId: string,
+    input: UpsertParticipantInput,
+  ): MeetingParticipant {
+    const platformId = input.platformParticipantId.trim() || "__unknown__";
+    const cleanDisplayName = input.displayName?.trim() || null;
+    const existing = stmtGetParticipantByPlatformId.get(meetingId, platformId) as
+      RawParticipantRow | undefined;
+
+    if (!existing) {
+      const id = crypto.randomUUID();
+      const speakerKey = allocateNextSpeakerKey(meetingId);
+      const isHost = input.isHost ? 1 : 0;
+      const joinedAt = input.joinedAt ?? null;
+      const leftAt = input.clearLeftAt ? null : (input.leftAt ?? null);
+      stmtInsertParticipant.run(
+        id,
+        meetingId,
+        platformId,
+        speakerKey,
+        cleanDisplayName,
+        isHost,
+        joinedAt,
+        leftAt,
+      );
+      return {
+        id,
+        meetingId,
+        platformParticipantId: platformId,
+        speakerKey,
+        displayName: cleanDisplayName,
+        isHost: isHost === 1,
+        joinedAt,
+        leftAt,
+      };
+    }
+
+    const nextDisplayName = cleanDisplayName !== null ? cleanDisplayName : existing.display_name;
+    const nextIsHost = input.isHost !== undefined ? (input.isHost ? 1 : 0) : existing.is_host;
+    const nextJoinedAt = input.joinedAt ?? existing.joined_at;
+    const nextLeftAt = input.clearLeftAt
+      ? null
+      : input.leftAt !== undefined
+        ? input.leftAt
+        : existing.left_at;
+
+    stmtUpdateParticipant.run(nextDisplayName, nextIsHost, nextJoinedAt, nextLeftAt, existing.id);
+
+    return {
+      id: existing.id,
+      meetingId,
+      platformParticipantId: existing.platform_participant_id,
+      speakerKey: existing.speaker_key,
+      displayName: nextDisplayName,
+      isHost: nextIsHost === 1,
+      joinedAt: nextJoinedAt,
+      leftAt: nextLeftAt,
+    };
+  }
+
+  function toInternalBotInfo(row: RawMeetingRow): InternalBotMeetingInfo {
+    return {
+      id: row.id,
+      botId: row.bot_id ?? null,
+      botProvider: row.bot_provider ? BotProviderSchema.parse(row.bot_provider) : null,
+      botStatus: row.bot_status ? BotStatusSchema.parse(row.bot_status) : null,
+      botTranscriptStatus: row.bot_transcript_status
+        ? BotTranscriptStatusSchema.parse(row.bot_transcript_status)
+        : null,
+      botMediaDeletionStatus: row.bot_media_deletion_status
+        ? BotMediaDeletionStatusSchema.parse(row.bot_media_deletion_status)
+        : null,
+      botRealtimeMode: row.bot_realtime_mode === 1,
+      isDemo: row.is_demo === 1,
+      status: MeetingStatusSchema.parse(row.status),
+      language: row.language,
+      notesLanguage: NotesLanguageSchema.catch("en").parse(row.notes_language ?? "en"),
+      startedAt: row.started_at,
+      summary: row.summary,
+    };
+  }
 
   function loadMeetingDetail(row: RawMeetingRow): MeetingDetail {
     const meeting = mapMeetingRow(row);
@@ -691,18 +1162,7 @@ export function createMeetingRepository(
     const actionItems = (stmtGetActionItems.all(meeting.id) as RawActionItemRow[]).map(
       mapActionItemRow,
     );
-    const speakerRows = stmtGetSpeakerNames.all(meeting.id) as RawSpeakerNameRow[];
-    const speakerNames: SpeakerNameMap = {};
-    for (const entry of speakerRows) {
-      if (SPEAKER_KEY_REGEX.test(entry.speaker)) {
-        Object.defineProperty(speakerNames, entry.speaker, {
-          value: entry.display_name,
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-      }
-    }
+    const { participants, speakerNames } = loadEffectiveSpeakerMap(meeting.id);
 
     return {
       ...meeting,
@@ -710,6 +1170,7 @@ export function createMeetingRepository(
       decisions,
       actionItems,
       speakerNames,
+      participants,
     };
   }
 
@@ -789,13 +1250,15 @@ export function createMeetingRepository(
         if (patch.speakerNames !== undefined) {
           const patchKeys = Object.getOwnPropertyNames(patch.speakerNames);
           const existingSpeakers = new Set(
-            (stmtGetDistinctSpeakers.all(id) as Array<{ speaker: string }>).map((r) => r.speaker),
+            (stmtGetDistinctSpeakers.all(id, id) as Array<{ speaker: string }>).map(
+              (r) => r.speaker,
+            ),
           );
 
-          const merged = new Map<string, string>();
-          for (const row of stmtGetSpeakerNames.all(id) as RawSpeakerNameRow[]) {
-            merged.set(row.speaker, row.display_name);
-          }
+          const merged = loadManualSpeakerOverrides(id);
+          const participants = (stmtGetParticipants.all(id) as RawParticipantRow[]).map(
+            mapParticipantRow,
+          );
 
           for (const speaker of patchKeys) {
             if (!SPEAKER_KEY_REGEX.test(speaker)) {
@@ -816,16 +1279,22 @@ export function createMeetingRepository(
             }
           }
 
-          // Reject case-insensitive duplicates across other speakers' display names
-          // and other speakers' default "Speaker N" labels.
+          const effectiveAfter = resolveEffectiveSpeakerNames(participants, merged);
+
+          // Reject case-insensitive duplicates across manual overrides and other speakers' effective names.
           for (const [speaker, customName] of merged.entries()) {
             const customLower = customName.toLowerCase();
             for (const other of existingSpeakers) {
               if (other === speaker) {
                 continue;
               }
-              const otherDisplayLower = (merged.get(other) ?? other).toLowerCase();
-              if (customLower === otherDisplayLower || customLower === other.toLowerCase()) {
+              const otherEffective = Object.prototype.hasOwnProperty.call(effectiveAfter, other)
+                ? effectiveAfter[other]!
+                : other;
+              if (
+                customLower === otherEffective.toLowerCase() ||
+                customLower === other.toLowerCase()
+              ) {
                 throw new MeetingValidationError(
                   `Speaker name "${customName}" conflicts with another speaker in this meeting`,
                 );
@@ -862,6 +1331,8 @@ export function createMeetingRepository(
         meeting_id: input.meetingId,
         idx: input.idx,
         speaker: input.speaker,
+        participant_id: input.participantId ?? null,
+        provider_event_key: input.providerEventKey ?? null,
         start_ms: input.startMs,
         end_ms: input.endMs,
         text: input.text,
@@ -872,6 +1343,7 @@ export function createMeetingRepository(
         meetingId: input.meetingId,
         idx: input.idx,
         speaker: input.speaker,
+        participantId: input.participantId ?? null,
         startMs: input.startMs,
         endMs: input.endMs,
         text: input.text,
@@ -931,6 +1403,9 @@ export function createMeetingRepository(
         const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
         if (!existing) {
           return { outcome: "missing" };
+        }
+        if (existing.source === "google_meet_bot") {
+          return { outcome: "not_pending" };
         }
         if (existing.status !== "finalizing" || existing.speaker_refinement !== "pending") {
           return { outcome: "not_pending" };
@@ -1014,6 +1489,10 @@ export function createMeetingRepository(
         const stale = stmtFindStaleMeetings.all() as Array<{
           id: string;
           status: string;
+          source: string;
+          bot_provider: string | null;
+          bot_id: string | null;
+          bot_status: string | null;
           started_at: string;
           ended_at: string | null;
           summary: string | null;
@@ -1021,8 +1500,21 @@ export function createMeetingRepository(
         }>;
         const resetTranslationChanges = stmtResetPendingTranslations.run().changes;
         const notesPendingIds: string[] = [];
+        const activeBotMeetingIds: string[] = [];
+        let recoveredNonBotOrMockCount = 0;
 
         for (const row of stale) {
+          if (row.source === "google_meet_bot") {
+            const isActiveBotStatus =
+              row.bot_status !== null && row.bot_status !== "done" && row.bot_status !== "failed";
+            if (row.bot_provider === "recall" && row.bot_id && isActiveBotStatus) {
+              // Defer reconciliation to BotLifecycleManager polling Recall API instead of prematurely finalizing.
+              activeBotMeetingIds.push(row.id);
+              continue;
+            }
+          }
+
+          recoveredNonBotOrMockCount += 1;
           if (row.speaker_refinement === "pending") {
             stmtSetSpeakerRefinement.run("failed", row.id);
           }
@@ -1043,6 +1535,21 @@ export function createMeetingRepository(
             durationMs = Number.isFinite(startedMs)
               ? Math.max(0, Date.parse(endedAt) - startedMs)
               : 0;
+          }
+
+          if (
+            row.source === "google_meet_bot" &&
+            row.bot_status !== "done" &&
+            row.bot_status !== "failed"
+          ) {
+            stmtUpdateBotStatus.run(
+              "failed",
+              "interrupted_restart",
+              "failed",
+              endedAt,
+              durationMs,
+              row.id,
+            );
           }
 
           if (row.status === "recording") {
@@ -1068,8 +1575,13 @@ export function createMeetingRepository(
           }
         }
 
-        const extraTranslationRecovered = stale.length === 0 ? resetTranslationChanges : 0;
-        return { recoveredCount: stale.length + extraTranslationRecovered, notesPendingIds };
+        const extraTranslationRecovered =
+          recoveredNonBotOrMockCount === 0 ? resetTranslationChanges : 0;
+        return {
+          recoveredCount: recoveredNonBotOrMockCount + extraTranslationRecovered,
+          notesPendingIds,
+          activeBotMeetingIds,
+        };
       });
       return tx();
     },
@@ -1210,6 +1722,7 @@ export function createMeetingRepository(
         language: detail.language,
         notesLanguage: detail.notesLanguage,
         translationStatus: detail.translationStatus,
+        botTranscriptStatus: detail.botTranscriptStatus,
         startedAt: detail.startedAt,
         endedAt: detail.endedAt,
         durationMs: detail.durationMs,
@@ -1328,6 +1841,18 @@ export function createMeetingRepository(
         src_seg_text_en: string | null;
       }>;
 
+      const speakerMapCache = new Map<string, SpeakerNameMap>();
+      const resolveChatSpeaker = (srcMeetingId: string, rawSpeaker: string): string => {
+        let map = speakerMapCache.get(srcMeetingId);
+        if (!map) {
+          map = loadEffectiveSpeakerMap(srcMeetingId).speakerNames;
+          speakerMapCache.set(srcMeetingId, map);
+        }
+        return Object.prototype.hasOwnProperty.call(map, rawSpeaker)
+          ? map[rawSpeaker]!
+          : rawSpeaker;
+      };
+
       const byId = new Map<string, ChatMessage>();
       for (const row of rows) {
         let message = byId.get(row.msg_id);
@@ -1360,16 +1885,17 @@ export function createMeetingRepository(
             translated && translated !== row.src_seg_text.trim()
               ? `${row.src_seg_text} [English translation: ${translated}]`
               : row.src_seg_text;
+          const resolvedSpeaker = resolveChatSpeaker(row.src_meeting_id, row.src_display_speaker);
           const source: AskSource = {
             sourceId: row.source_id,
             meetingId: row.src_meeting_id,
             meetingTitle: row.src_meeting_title,
             idx: row.src_idx,
             startMs: row.src_start_ms,
-            speaker: row.src_display_speaker,
+            speaker: resolvedSpeaker,
             text: formatTranscriptLine({
               startMs: row.src_start_ms,
-              speaker: row.src_display_speaker,
+              speaker: resolvedSpeaker,
               text: sourceText,
             }),
           };
@@ -1428,6 +1954,321 @@ export function createMeetingRepository(
       }
 
       return true;
+    },
+
+    countActiveRealBots(): number {
+      const row = stmtCountActiveRealBots.get() as { cnt: number };
+      return row.cnt;
+    },
+
+    reserveBotMeeting(input: ReserveBotMeetingInput): ReserveBotMeetingResult {
+      const tx = db.transaction((): ReserveBotMeetingResult => {
+        if (input.botProvider === "recall" && !input.isDemo) {
+          const active = (stmtCountActiveRealBots.get() as { cnt: number }).cnt;
+          const cap = input.maxActiveRealBots ?? 1;
+          if (active >= cap) {
+            return { outcome: "limit_reached", activeCount: active };
+          }
+        }
+
+        const id = input.id ?? crypto.randomUUID();
+        const now = new Date().toISOString();
+        const notesLanguage = NotesLanguageSchema.parse(input.notesLanguage ?? "en");
+        const title = input.title?.trim() || "Google Meet Recording";
+        const mediaStatus: BotMediaDeletionStatus =
+          input.isDemo || input.botProvider === "mock" ? "not_applicable" : "pending";
+
+        stmtInsertBotMeeting.run({
+          id,
+          title,
+          status: "recording",
+          is_demo: input.isDemo ? 1 : 0,
+          language: input.language,
+          notes_language: notesLanguage,
+          consent_at: now,
+          started_at: now,
+          created_at: now,
+          bot_provider: input.botProvider,
+          bot_media_deletion_status: mediaStatus,
+          bot_realtime_mode: input.botRealtimeMode ? 1 : 0,
+        });
+
+        const created = stmtGetMeetingById.get(id) as RawMeetingRow;
+        return { outcome: "reserved", meeting: mapMeetingRow(created) };
+      });
+      return tx();
+    },
+
+    attachRemoteBotId(meetingId: string, botId: string, botStatus: BotStatus = "joining"): boolean {
+      const tx = db.transaction((): boolean => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return false;
+        }
+        stmtAttachRemoteBotId.run(botId, BotStatusSchema.parse(botStatus), meetingId);
+        return true;
+      });
+      return tx();
+    },
+
+    markBotCreateFailure(meetingId: string, errorCode: string): boolean {
+      const info = stmtMarkBotCreateFailure.run(errorCode, meetingId);
+      return info.changes > 0;
+    },
+
+    getInternalBotInfo(meetingId: string): InternalBotMeetingInfo | null {
+      const row = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+      return row ? toInternalBotInfo(row) : null;
+    },
+
+    getMeetingIdByBotId(botId: string): string | null {
+      const row = stmtGetMeetingByBotId.get(botId) as { id: string } | undefined;
+      return row ? row.id : null;
+    },
+
+    listActiveBotMeetings(): InternalBotMeetingInfo[] {
+      const rows = stmtListActiveBotMeetings.all() as RawMeetingRow[];
+      return rows.map(toInternalBotInfo);
+    },
+
+    listPendingMediaDeletionMeetings(): InternalBotMeetingInfo[] {
+      const rows = stmtListPendingMediaDeletions.all() as RawMeetingRow[];
+      return rows.map(toInternalBotInfo);
+    },
+
+    recordWebhookEventIfNew(eventId: string, botId: string | null, eventType: string): boolean {
+      const info = stmtRecordWebhookEvent.run(eventId, botId, eventType, new Date().toISOString());
+      return info.changes > 0;
+    },
+
+    upsertBotParticipant(
+      meetingId: string,
+      input: UpsertParticipantInput,
+    ): MeetingParticipant | null {
+      const tx = db.transaction((): MeetingParticipant | null => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return null;
+        }
+        return upsertParticipantInternal(meetingId, input);
+      });
+      return tx();
+    },
+
+    appendBotTranscriptSegment(input: AppendBotSegmentInput): MeetingSegment | null {
+      const cleanText = input.text.trim();
+      if (!cleanText) {
+        return null;
+      }
+
+      const tx = db.transaction((): MeetingSegment | null => {
+        const existing = stmtGetMeetingById.get(input.meetingId) as RawMeetingRow | undefined;
+        if (!existing || existing.bot_status === "done" || existing.bot_status === "failed") {
+          return null;
+        }
+
+        const participant = upsertParticipantInternal(input.meetingId, {
+          platformParticipantId: input.platformParticipantId?.trim() || "__unknown__",
+          displayName: input.displayName ?? null,
+          isHost: input.isHost,
+        });
+
+        const dup = stmtFindSegmentByProviderKey.get(input.meetingId, input.providerEventKey) as
+          RawSegmentRow | undefined;
+        if (dup) {
+          return mapSegmentRow(dup);
+        }
+
+        const maxRow = stmtMaxSegmentIdx.get(input.meetingId) as { max_idx: number };
+        const nextIdx = maxRow.max_idx + 1;
+        const id = crypto.randomUUID();
+        const safeStartMs = Math.max(0, Math.round(input.startMs));
+        const safeEndMs = Math.max(safeStartMs, Math.round(input.endMs));
+
+        stmtInsertSegment.run({
+          id,
+          meeting_id: input.meetingId,
+          idx: nextIdx,
+          speaker: participant.speakerKey,
+          participant_id: participant.platformParticipantId,
+          provider_event_key: input.providerEventKey,
+          start_ms: safeStartMs,
+          end_ms: safeEndMs,
+          text: cleanText,
+        });
+
+        return {
+          id,
+          meetingId: input.meetingId,
+          idx: nextIdx,
+          speaker: participant.speakerKey,
+          participantId: participant.platformParticipantId,
+          startMs: safeStartMs,
+          endMs: safeEndMs,
+          text: cleanText,
+          textEn: null,
+        };
+      });
+      return tx();
+    },
+
+    updateBotStatus(meetingId: string, input: UpdateBotStatusInput): boolean {
+      const tx = db.transaction((): boolean => {
+        const existing = stmtGetMeetingById.get(meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return false;
+        }
+        // Prevent late out-of-order statuses from reverting a terminal reconciled bot state.
+        if (existing.bot_status === "done" || existing.bot_status === "failed") {
+          return false;
+        }
+        stmtUpdateBotStatus.run(
+          BotStatusSchema.parse(input.botStatus),
+          input.botErrorCode ?? null,
+          input.botTranscriptStatus
+            ? BotTranscriptStatusSchema.parse(input.botTranscriptStatus)
+            : null,
+          input.endedAt ?? null,
+          input.durationMs !== undefined && input.durationMs !== null
+            ? Math.max(0, Math.round(input.durationMs))
+            : null,
+          meetingId,
+        );
+        return true;
+      });
+      return tx();
+    },
+
+    setBotMediaDeletionStatus(meetingId: string, status: BotMediaDeletionStatus): boolean {
+      const info = stmtSetBotMediaDeletionStatus.run(
+        BotMediaDeletionStatusSchema.parse(status),
+        meetingId,
+      );
+      return info.changes > 0;
+    },
+
+    reconcileBotFinalTranscript(input: ReconcileBotTranscriptInput): ReconcileBotTranscriptResult {
+      const tx = db.transaction((): ReconcileBotTranscriptResult => {
+        const existing = stmtGetMeetingById.get(input.meetingId) as RawMeetingRow | undefined;
+        if (!existing) {
+          return { outcome: "missing" };
+        }
+        if (existing.bot_status === "done" && existing.bot_transcript_status === "done") {
+          return { outcome: "already_done" };
+        }
+
+        for (const p of input.participants ?? []) {
+          upsertParticipantInternal(input.meetingId, p);
+        }
+
+        const existingRows = stmtGetSegments.all(input.meetingId) as RawSegmentRow[];
+        let finalCount = 0;
+
+        if (!input.incomplete && input.authoritativeSegments !== undefined) {
+          // Resolve participants and preserve existing segment IDs when content/timing matches,
+          // sorted strictly chronologically without shifting overlapping utterances.
+          const resolvedList = input.authoritativeSegments
+            .filter((seg) => seg.text.trim().length > 0)
+            .map((seg) => {
+              const participant = upsertParticipantInternal(input.meetingId, {
+                platformParticipantId: seg.platformParticipantId?.trim() || "__unknown__",
+                displayName: seg.displayName ?? null,
+                isHost: seg.isHost,
+              });
+              const startMs = Math.max(0, Math.round(seg.startMs));
+              const endMs = Math.max(startMs, Math.round(seg.endMs));
+              return {
+                speaker: participant.speakerKey,
+                participantId: participant.platformParticipantId,
+                providerEventKey: seg.providerEventKey,
+                startMs,
+                endMs,
+                text: seg.text.trim(),
+              };
+            })
+            .sort((a, b) => {
+              if (a.startMs !== b.startMs) {
+                return a.startMs - b.startMs;
+              }
+              if (a.endMs !== b.endMs) {
+                return a.endMs - b.endMs;
+              }
+              return a.speaker.localeCompare(b.speaker);
+            });
+
+          const prevIdByKey = new Map<string, string>();
+          for (const prev of existingRows) {
+            if (prev.provider_event_key) {
+              prevIdByKey.set(prev.provider_event_key, prev.id);
+            }
+          }
+
+          stmtDeleteSegmentsByMeeting.run(input.meetingId);
+          resolvedList.forEach((seg, idx) => {
+            const preservedId = prevIdByKey.get(seg.providerEventKey) ?? crypto.randomUUID();
+            stmtInsertSegment.run({
+              id: preservedId,
+              meeting_id: input.meetingId,
+              idx,
+              speaker: seg.speaker,
+              participant_id: seg.participantId,
+              provider_event_key: seg.providerEventKey,
+              start_ms: seg.startMs,
+              end_ms: seg.endMs,
+              text: seg.text,
+            });
+          });
+          finalCount = resolvedList.length;
+        } else {
+          // Incomplete final artifact: preserve all received live segments in canonical chronological order.
+          const sortedExisting = [...existingRows].sort((a, b) => {
+            if (a.start_ms !== b.start_ms) {
+              return a.start_ms - b.start_ms;
+            }
+            if (a.end_ms !== b.end_ms) {
+              return a.end_ms - b.end_ms;
+            }
+            return a.idx - b.idx;
+          });
+          stmtDeleteSegmentsByMeeting.run(input.meetingId);
+          sortedExisting.forEach((seg, idx) => {
+            stmtInsertSegment.run({
+              id: seg.id,
+              meeting_id: input.meetingId,
+              idx,
+              speaker: seg.speaker,
+              participant_id: seg.participant_id ?? null,
+              provider_event_key: seg.provider_event_key ?? null,
+              start_ms: seg.start_ms,
+              end_ms: seg.end_ms,
+              text: seg.text,
+            });
+          });
+          finalCount = sortedExisting.length;
+        }
+
+        const nextStatus: MeetingStatus = finalCount > 0 ? "finalizing" : "done";
+        const nextTranscriptStatus: BotTranscriptStatus = input.incomplete ? "incomplete" : "done";
+        stmtFinalizeReconciledBotMeeting.run(
+          input.endedAt,
+          Math.max(0, Math.round(input.durationMs)),
+          nextStatus,
+          nextTranscriptStatus,
+          input.errorCode ?? null,
+          input.meetingId,
+        );
+
+        if (finalCount > 0) {
+          indexMeetingInternal(input.meetingId);
+        }
+
+        return {
+          outcome: "reconciled",
+          shouldEnqueueNotes: finalCount > 0 && existing.summary === null,
+          segmentCount: finalCount,
+        };
+      });
+      return tx();
     },
   };
 }

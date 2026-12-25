@@ -55,14 +55,19 @@ Triggering **Delete** (in `/dashboard`, `/meetings/[id]`, or `DELETE /api/meetin
 4. Runs `PRAGMA wal_checkpoint(TRUNCATE)` so deleted bytes do not linger in the `-wal` file or freed SQLite pages.
 5. Removes any referenced `audio_path` file only after path-traversal validation confines it inside `AUDIO_DIR` (in normal operation `audio_path` is always `NULL`).
 
-**Honest Limits of Deletion:**
-
-- Files already downloaded by a user (`export.md`, `export.pdf`) or copied out of shared notes exist outside Vinxa Live and cannot be deleted remotely.
-- Audio or transcripts already processed by external cloud STT/LLM providers remain governed by each third-party vendor's retention policy.
+- **Google Meet Bot & Media Deletion (`BOT_PROVIDER=recall`):**
+  - Complete Google Meet URLs, meeting access codes, unnecessary participant emails, and presigned provider `download_url` values are **never** saved in SQLite or written to logs.
+  - Video capture is disabled (`video_mixed_mp4: null`). After downloading and validating the final transcript over an SSRF-checked `https:` URL (never forwarding Recall `Authorization` headers), Vinxa Live triggers `POST /api/v1/bot/{id}/delete_media/` and tracks `bot_media_deletion_status` (`pending | deleted | failed`), offering retries when cleanup fails.
+  - **Restricted public webhook ingress:** Public webhook traffic runs on a separate HTTP server (`WEBHOOK_INGRESS_PORT`, exposing **only** `POST /api/webhooks/recall`) with raw-body Standard Webhooks / Svix HMAC-SHA256 verification, 5-minute replay rejection, 256 KiB size limit, and durable SQLite deduplication (`bot_webhook_events`). Private API routes remain inaccessible (`404`) on that ingress.
+- **Hard deletion:** When an active bot meeting is permanently deleted, `BotLifecycleManager` cancels local tracking, sends best-effort `leave_call` + `delete_media` to Recall, wipes all SQLite/FTS/participant rows, and ensures late arriving webhooks never recreate deleted rows.
 
 ---
 
-## 5. Share-Link Behavior (`/shared/[token]`)
+**Honest Limits of Deletion & Bot Retention:**
+
+- Zero Recall retention is **not** claimed unless remote `bot_media_deletion_status` confirms `"deleted"` or account retention is configured; audio/transcripts processed by external vendors remain subject to their policies until deleted.
+- Files already downloaded by a user (`export.md`, `export.pdf`) or copied out of shared notes exist outside Vinxa Live and cannot be deleted remotely.
+- Audio or transcripts already processed by external cloud STT/LLM providers remain governed by each third-party vendor's retention policy.
 
 - Share tokens are generated with `crypto.randomBytes(32).toString("base64url")` (256 bits of entropy).
 - `GET /api/shared/:token` omits internal fields (`consentAt`, `audioPath`, `shareToken`, `lastNotesError`).

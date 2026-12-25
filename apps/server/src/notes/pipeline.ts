@@ -5,6 +5,7 @@ import {
   type NotesLanguage,
   type NotesOutput,
   NotesOutputSchema,
+  type SpeakerNameMap,
 } from "@vinxa/shared";
 import type { MeetingRepository } from "../db/repository.js";
 import type { LlmProvider } from "../providers/llm.js";
@@ -42,12 +43,14 @@ export class NotesCancelledError extends Error {
  */
 export function formatTranscriptLines(
   segments: readonly Pick<MeetingSegment, "startMs" | "speaker" | "text">[],
+  speakerNames?: SpeakerNameMap,
 ): string {
   return segments
     .map((seg) =>
       formatTranscriptLine({
         startMs: seg.startMs,
         speaker: seg.speaker,
+        speakerNames,
         text: seg.text,
       }),
     )
@@ -61,6 +64,7 @@ export function formatTranscriptLines(
 export function chunkTranscriptSegments(
   segments: readonly Pick<MeetingSegment, "startMs" | "speaker" | "text">[],
   targetChars = CHUNK_TARGET_CHARS,
+  speakerNames?: SpeakerNameMap,
 ): string[] {
   const chunks: string[] = [];
   let currentLines: string[] = [];
@@ -70,6 +74,7 @@ export function chunkTranscriptSegments(
     const line = formatTranscriptLine({
       startMs: seg.startMs,
       speaker: seg.speaker,
+      speakerNames,
       text: seg.text,
     });
     const addedLength = currentLines.length === 0 ? line.length : line.length + 1;
@@ -198,6 +203,7 @@ export interface NotesAttemptLogger {
 export interface GenerateNotesOptions {
   meetingId: string;
   segments: readonly MeetingSegment[];
+  speakerNames?: SpeakerNameMap;
   llm: LlmProvider;
   notesLanguage?: NotesLanguage;
   attemptTimeoutMs?: number;
@@ -314,7 +320,7 @@ export async function generateMeetingNotes(
   const mergeMaxDecisions = options.mergeMaxDecisions ?? MERGE_MAX_DECISIONS;
   const mergeMaxActionItems = options.mergeMaxActionItems ?? MERGE_MAX_ACTION_ITEMS;
 
-  const fullTranscript = formatTranscriptLines(options.segments);
+  const fullTranscript = formatTranscriptLines(options.segments, options.speakerNames);
   const notesLanguage = options.notesLanguage ?? "en";
 
   let rawNotes: NotesOutput;
@@ -333,7 +339,11 @@ export async function generateMeetingNotes(
       logger: options.logger,
     });
   } else {
-    const chunks = chunkTranscriptSegments(options.segments, chunkTargetChars);
+    const chunks = chunkTranscriptSegments(
+      options.segments,
+      chunkTargetChars,
+      options.speakerNames,
+    );
     let partials: NotesOutput[] = [];
 
     for (let i = 0; i < chunks.length; i += 1) {
@@ -552,6 +562,7 @@ export class NotesJobManager {
       const result = await generateMeetingNotes({
         meetingId,
         segments: detail.segments,
+        speakerNames: detail.speakerNames,
         llm,
         notesLanguage: targetNotesLanguage,
         attemptTimeoutMs: this.options.attemptTimeoutMs,

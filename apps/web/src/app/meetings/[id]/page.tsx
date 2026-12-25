@@ -7,6 +7,7 @@ import {
   formatNotesLanguageLabel,
   formatSpokenLanguageLabel,
   hasCompleteEnglishTranslation,
+  isBotMeetingUnfinished,
   isPdfNotesLanguageSupported,
   type MeetingDetail,
   MeetingDetailSchema,
@@ -41,16 +42,41 @@ const POLL_INTERVAL_MS = 2000;
 const POLL_HARD_STOP_MS = 3 * 60 * 1000;
 
 function statusBadgeMeta(
-  status: MeetingDetail["status"],
-  speakerRefinement?: MeetingDetail["speakerRefinement"],
+  meeting: Pick<MeetingDetail, "status" | "speakerRefinement" | "source" | "botStatus">,
 ): { label: string; className: string } {
-  switch (status) {
+  if (meeting.source === "google_meet_bot" && meeting.botStatus) {
+    switch (meeting.botStatus) {
+      case "queued":
+      case "joining":
+        return { label: "Joining", className: "bg-blue-100 text-blue-800" };
+      case "in_waiting_room":
+        return { label: "Waiting for host admission", className: "bg-amber-100 text-amber-900" };
+      case "in_call_not_recording":
+        return { label: "In call (waiting)", className: "bg-amber-100 text-amber-800" };
+      case "recording":
+        return { label: "Recording", className: "bg-red-100 text-red-800" };
+      case "call_ended":
+        return { label: "Call ended", className: "bg-amber-100 text-amber-900" };
+      case "transcript_processing":
+        return {
+          label: "Processing final transcript...",
+          className: "bg-amber-100 text-amber-900",
+        };
+      case "failed":
+        return { label: "Bot failed", className: "bg-red-100 text-red-800" };
+      case "done":
+        break;
+    }
+  }
+  switch (meeting.status) {
     case "recording":
       return { label: "Recording", className: "bg-red-100 text-red-800" };
     case "finalizing":
       return {
         label:
-          speakerRefinement === "pending" ? "Improving speaker labels..." : "Generating notes...",
+          meeting.speakerRefinement === "pending"
+            ? "Improving speaker labels..."
+            : "Generating notes...",
         className: "bg-amber-100 text-amber-800",
       };
     case "done":
@@ -74,6 +100,8 @@ export default function MeetingDetailPage() {
     null,
   );
   const [translatingAction, setTranslatingAction] = useState(false);
+  const [leavingBot, setLeavingBot] = useState(false);
+  const [retryingMediaDelete, setRetryingMediaDelete] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [toastError, setToastError] = useState<string | null>(null);
 
@@ -138,7 +166,7 @@ export default function MeetingDetailPage() {
           return null;
         }
         setState({ status: "ready", meeting: parsed.data });
-        if (parsed.data.status !== "finalizing") {
+        if (parsed.data.status !== "finalizing" && !isBotMeetingUnfinished(parsed.data)) {
           pollStartedAtRef.current = null;
           setPollingTimedOut(false);
         }
@@ -199,7 +227,9 @@ export default function MeetingDetailPage() {
   const currentStatus = state.status === "ready" ? state.meeting.status : null;
   const currentTranslationStatus =
     state.status === "ready" ? state.meeting.translationStatus : null;
-  const shouldPoll = currentStatus === "finalizing" || currentTranslationStatus === "pending";
+  const botUnfinished = state.status === "ready" && isBotMeetingUnfinished(state.meeting);
+  const shouldPoll =
+    currentStatus === "finalizing" || currentTranslationStatus === "pending" || botUnfinished;
 
   useEffect(() => {
     if (state.status !== "ready") {
@@ -293,7 +323,10 @@ export default function MeetingDetailPage() {
         const updated = await fetchMeeting(controller.signal);
         if (
           !unmounted &&
-          (updated?.status === "finalizing" || updated?.translationStatus === "pending")
+          updated &&
+          (updated.status === "finalizing" ||
+            updated.translationStatus === "pending" ||
+            isBotMeetingUnfinished(updated))
         ) {
           scheduleOrRun(false);
         }
@@ -562,6 +595,55 @@ export default function MeetingDetailPage() {
     }
   };
 
+  const handleLeaveBot = async () => {
+    if (leavingBot || !id) {
+      return;
+    }
+    setLeavingBot(true);
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/bot/leave`,
+        {
+          method: "POST",
+        },
+      );
+      if (!res.ok) {
+        const errBody = ApiErrorSchema.safeParse(await res.json().catch(() => null));
+        setActionError(errBody.success ? errBody.data.message : "Could not remove Vinxa Bot.");
+        return;
+      }
+      await fetchMeeting(undefined, true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not remove Vinxa Bot.");
+    } finally {
+      setLeavingBot(false);
+    }
+  };
+
+  const handleRetryMediaDelete = async () => {
+    if (retryingMediaDelete || !id) {
+      return;
+    }
+    setRetryingMediaDelete(true);
+    setToastError(null);
+    try {
+      const res = await fetch(
+        `${getApiBaseUrl()}/api/meetings/${encodeURIComponent(id)}/bot/retry-media-delete`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        setToastError("Could not retry remote media deletion.");
+        return;
+      }
+      await fetchMeeting(undefined, true);
+    } catch {
+      setToastError("Could not retry remote media deletion.");
+    } finally {
+      setRetryingMediaDelete(false);
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (deletePending) {
       return;
@@ -703,12 +785,15 @@ export default function MeetingDetailPage() {
         uniqueSpeakers.push(seg.speaker);
       }
     }
+    for (const p of state.meeting.participants) {
+      if (!seen.has(p.speakerKey)) {
+        seen.add(p.speakerKey);
+        uniqueSpeakers.push(p.speakerKey);
+      }
+    }
   }
 
-  const badge =
-    state.status === "ready"
-      ? statusBadgeMeta(state.meeting.status, state.meeting.speakerRefinement)
-      : null;
+  const badge = state.status === "ready" ? statusBadgeMeta(state.meeting) : null;
   const activeShareUrl =
     state.status === "ready"
       ? (explicitShareUrl ??
@@ -727,6 +812,7 @@ export default function MeetingDetailPage() {
     state.status !== "ready" ||
     state.meeting.status === "recording" ||
     state.meeting.status === "finalizing" ||
+    isBotMeetingUnfinished(state.meeting) ||
     exportingFormat !== null;
 
   return (
@@ -893,9 +979,9 @@ export default function MeetingDetailPage() {
               {!activeShareUrl && (
                 <button
                   type="button"
-                  disabled={sharingPending}
+                  disabled={sharingPending || botUnfinished}
                   onClick={() => void handleCreateShareLink()}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-50"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {sharingPending ? "Creating link..." : "Share"}
                 </button>
@@ -975,6 +1061,118 @@ export default function MeetingDetailPage() {
             >
               {actionError}
             </div>
+          )}
+
+          {state.meeting.source === "google_meet_bot" && (
+            <section
+              aria-live="polite"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900">Vinxa Meeting Bot</span>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                      state.meeting.isDemo || state.meeting.botProvider === "mock"
+                        ? "bg-amber-100 text-amber-900"
+                        : "bg-slate-100 text-slate-800"
+                    }`}
+                  >
+                    {state.meeting.isDemo || state.meeting.botProvider === "mock"
+                      ? "Simulated Bot"
+                      : state.meeting.botRealtimeMode
+                        ? "Live Real Bot (Webhooks)"
+                        : "Real Bot (Post-Meeting Retrieval)"}
+                  </span>
+                  {state.meeting.botMediaDeletionStatus === "deleted" && (
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                      Provider media deleted
+                    </span>
+                  )}
+                  {state.meeting.botMediaDeletionStatus === "pending" && (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                      Provider media cleanup pending
+                    </span>
+                  )}
+                  {state.meeting.botMediaDeletionStatus === "failed" && (
+                    <button
+                      type="button"
+                      disabled={retryingMediaDelete}
+                      onClick={() => void handleRetryMediaDelete()}
+                      className="rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-medium text-red-800 hover:bg-red-200 disabled:opacity-50"
+                    >
+                      {retryingMediaDelete
+                        ? "Retrying cleanup..."
+                        : "Media deletion failed — Retry"}
+                    </button>
+                  )}
+                </div>
+
+                {botUnfinished && (
+                  <button
+                    type="button"
+                    disabled={leavingBot}
+                    onClick={() => void handleLeaveBot()}
+                    className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {leavingBot ? "Removing..." : "Remove Vinxa Bot"}
+                  </button>
+                )}
+              </div>
+
+              {state.meeting.botStatus === "in_waiting_room" && (
+                <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                  Vinxa Bot is in the Google Meet waiting room. Ask the meeting host to admit{" "}
+                  <strong>Vinxa Bot</strong> so recording can begin.
+                </p>
+              )}
+
+              {state.meeting.botStatus === "failed" && (
+                <p className="mt-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+                  Vinxa Bot could not complete this meeting
+                  {state.meeting.botErrorCode ? ` (${state.meeting.botErrorCode})` : ""}. Check host
+                  admission, link validity, or provider credentials.
+                </p>
+              )}
+
+              {state.meeting.botTranscriptStatus === "incomplete" && (
+                <p className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                  Final provider transcript artifact was unavailable
+                  {state.meeting.botErrorCode ? ` (${state.meeting.botErrorCode})` : ""}; preserved
+                  live transcript segments are shown below and may be incomplete.
+                </p>
+              )}
+
+              {state.meeting.participants.length > 0 && (
+                <div className="mt-3">
+                  <p className="text-xs font-semibold text-slate-700">
+                    Meeting participants ({state.meeting.participants.length})
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {state.meeting.participants.map((p) => {
+                      const label = resolveSpeakerDisplayName(
+                        state.meeting.speakerNames,
+                        p.speakerKey,
+                      );
+                      return (
+                        <span
+                          key={p.id}
+                          className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs text-slate-800"
+                          title={`Participant ID: ${p.platformParticipantId}`}
+                        >
+                          {label}
+                          {p.isHost ? " (Host)" : ""}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-slate-500">
+                    Speaker labels come from separate participant streams where available; shared
+                    conference rooms or multi-person devices may still share one participant ID.
+                  </p>
+                </div>
+              )}
+            </section>
           )}
 
           {state.meeting.status === "finalizing" && (
@@ -1280,6 +1478,7 @@ export default function MeetingDetailPage() {
 
           {!state.meeting.isDemo &&
             state.meeting.status !== "recording" &&
+            !botUnfinished &&
             !(state.meeting.status === "finalizing" && state.meeting.segments.length === 0) && (
               <AskPanel
                 scopeTitle="Ask about this meeting"
@@ -1300,6 +1499,13 @@ export default function MeetingDetailPage() {
                     </span>
                   )}
                 {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
+                  state.meeting.source === "google_meet_bot" && (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                      Participant stream attribution
+                    </span>
+                  )}
+                {(state.meeting.status === "done" || state.meeting.status === "notes_failed") &&
+                  state.meeting.source !== "google_meet_bot" &&
                   (state.meeting.speakerRefinement === "skipped" ||
                     state.meeting.speakerRefinement === "failed") && (
                     <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
@@ -1310,6 +1516,7 @@ export default function MeetingDetailPage() {
                   !state.meeting.isDemo &&
                   state.meeting.status !== "recording" &&
                   state.meeting.status !== "finalizing" &&
+                  !botUnfinished &&
                   state.meeting.segments.length > 0 && (
                     <>
                       {state.meeting.translationStatus === "pending" && (
@@ -1338,6 +1545,7 @@ export default function MeetingDetailPage() {
                 !state.meeting.isDemo &&
                 state.meeting.status !== "recording" &&
                 state.meeting.status !== "finalizing" &&
+                !botUnfinished &&
                 state.meeting.segments.length > 0 && (
                   <div className="flex flex-wrap items-center gap-2">
                     {hasFullTranslation && (

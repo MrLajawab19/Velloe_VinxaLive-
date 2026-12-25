@@ -10,8 +10,90 @@ export const SttResultSchema = z.object({
 
 export type SttResult = z.infer<typeof SttResultSchema>;
 
-export const MeetingSourceSchema = z.enum(["mic", "tab", "both"]);
+export const MeetingSourceSchema = z.enum(["mic", "tab", "both", "google_meet_bot"]);
 export type MeetingSource = z.infer<typeof MeetingSourceSchema>;
+
+export const BotProviderSchema = z.enum(["mock", "recall"]);
+export type BotProvider = z.infer<typeof BotProviderSchema>;
+
+export const BotStatusSchema = z.enum([
+  "queued",
+  "joining",
+  "in_waiting_room",
+  "in_call_not_recording",
+  "recording",
+  "call_ended",
+  "transcript_processing",
+  "done",
+  "failed",
+]);
+export type BotStatus = z.infer<typeof BotStatusSchema>;
+
+export const BotTranscriptStatusSchema = z.enum([
+  "pending",
+  "processing",
+  "done",
+  "incomplete",
+  "failed",
+]);
+export type BotTranscriptStatus = z.infer<typeof BotTranscriptStatusSchema>;
+
+export const BotMediaDeletionStatusSchema = z.enum([
+  "pending",
+  "deleted",
+  "failed",
+  "not_applicable",
+]);
+export type BotMediaDeletionStatus = z.infer<typeof BotMediaDeletionStatusSchema>;
+
+export const MeetingParticipantSchema = z.object({
+  id: z.string().min(1),
+  meetingId: z.string().min(1),
+  platformParticipantId: z.string().min(1),
+  speakerKey: z.string().min(1),
+  displayName: z.string().nullable().default(null),
+  isHost: z.boolean().default(false),
+  joinedAt: z.string().nullable().default(null),
+  leftAt: z.string().nullable().default(null),
+});
+export type MeetingParticipant = z.infer<typeof MeetingParticipantSchema>;
+
+const GOOGLE_MEET_CODE_REGEX = /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}$/i;
+const GOOGLE_MEET_LOOKUP_REGEX = /^\/lookup\/[A-Za-z0-9_-]{4,64}$/;
+
+/**
+ * Validates and canonicalizes a Google Meet URL to https://meet.google.com/<code>
+ * without query parameters, fragments, or userinfo, returning null if invalid.
+ */
+export function parseSafeGoogleMeetUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") {
+    return null;
+  }
+  if (url.username || url.password || url.port) {
+    return null;
+  }
+  if (url.hostname.toLowerCase() !== "meet.google.com") {
+    return null;
+  }
+  const normalizedPath = url.pathname.replace(/\/+$/, "");
+  if (
+    !GOOGLE_MEET_CODE_REGEX.test(normalizedPath) &&
+    !GOOGLE_MEET_LOOKUP_REGEX.test(normalizedPath)
+  ) {
+    return null;
+  }
+  return `https://meet.google.com${normalizedPath}`;
+}
 
 export const MeetingStatusSchema = z.enum(["recording", "finalizing", "done", "notes_failed"]);
 export type MeetingStatus = z.infer<typeof MeetingStatusSchema>;
@@ -35,6 +117,7 @@ export const MeetingSegmentSchema = z.object({
   meetingId: z.string().min(1),
   idx: z.number().int().nonnegative(),
   speaker: z.string().min(1),
+  participantId: z.string().nullable().default(null),
   startMs: z.number().nonnegative(),
   endMs: z.number().nonnegative(),
   text: z.string(),
@@ -367,30 +450,108 @@ export const MeetingSchema = z.object({
   lastNotesError: z.string().nullable().default(null),
   speakerRefinement: SpeakerRefinementStatusSchema.nullable().default(null),
   translationStatus: TranslationStatusSchema.nullable().default(null),
+  botProvider: BotProviderSchema.nullable().default(null),
+  botStatus: BotStatusSchema.nullable().default(null),
+  botErrorCode: z.string().nullable().default(null),
+  botTranscriptStatus: BotTranscriptStatusSchema.nullable().default(null),
+  botMediaDeletionStatus: BotMediaDeletionStatusSchema.nullable().default(null),
+  botRealtimeMode: z.boolean().default(false),
   shareToken: z.string().nullable(),
   audioPath: z.string().nullable(),
   createdAt: z.string().min(1),
 });
 export type Meeting = z.infer<typeof MeetingSchema>;
 
+export function isBotMeetingUnfinished(
+  meeting: Pick<Meeting, "source" | "status" | "botStatus">,
+): boolean {
+  if (meeting.source !== "google_meet_bot") {
+    return false;
+  }
+  if (meeting.status === "recording") {
+    return true;
+  }
+  return (
+    meeting.botStatus !== null && meeting.botStatus !== "done" && meeting.botStatus !== "failed"
+  );
+}
+
 export const MeetingDetailSchema = MeetingSchema.extend({
   segments: z.array(MeetingSegmentSchema),
   decisions: z.array(DecisionRecordSchema),
   actionItems: z.array(ActionItemRecordSchema),
   speakerNames: SpeakerNameMapSchema,
+  participants: z.array(MeetingParticipantSchema).default([]),
 });
 export type MeetingDetail = z.infer<typeof MeetingDetailSchema>;
 
 export const CreateMeetingBodySchema = z
   .object({
     consent: z.literal(true),
-    source: MeetingSourceSchema,
+    source: z.enum(["mic", "tab", "both"]),
     language: SpokenLanguageSchema.default("en"),
     notesLanguage: NotesLanguageSchema.default("en"),
     demo: z.boolean().default(false),
   })
   .strict();
 export type CreateMeetingBody = z.infer<typeof CreateMeetingBodySchema>;
+
+export const CreateBotMeetingBodySchema = z
+  .object({
+    consent: z.literal(true),
+    meetingUrl: z
+      .string()
+      .trim()
+      .min(1, "Google Meet URL is required")
+      .refine((val) => parseSafeGoogleMeetUrl(val) !== null, {
+        message: "Enter a valid Google Meet link (https://meet.google.com/xxx-xxxx-xxx).",
+      }),
+    language: SpokenLanguageSchema.default("en"),
+    notesLanguage: NotesLanguageSchema.default("en"),
+    demo: z.boolean().default(false),
+  })
+  .strict();
+export type CreateBotMeetingBody = z.infer<typeof CreateBotMeetingBodySchema>;
+
+export const CreateBotMeetingResponseSchema = z.object({
+  id: z.string().min(1),
+  botStatus: BotStatusSchema,
+  botProvider: BotProviderSchema,
+  botRealtimeMode: z.boolean(),
+});
+export type CreateBotMeetingResponse = z.infer<typeof CreateBotMeetingResponseSchema>;
+
+export const BotStatusResponseSchema = z.object({
+  id: z.string().min(1),
+  status: MeetingStatusSchema,
+  botProvider: BotProviderSchema.nullable(),
+  botStatus: BotStatusSchema.nullable(),
+  botErrorCode: z.string().nullable(),
+  botTranscriptStatus: BotTranscriptStatusSchema.nullable(),
+  botMediaDeletionStatus: BotMediaDeletionStatusSchema.nullable(),
+  botRealtimeMode: z.boolean(),
+  participants: z.array(MeetingParticipantSchema),
+});
+export type BotStatusResponse = z.infer<typeof BotStatusResponseSchema>;
+
+export const BotSpokenLanguageCapabilitySchema = z.object({
+  code: SpokenLanguageSchema,
+  label: z.string(),
+  enabled: z.boolean(),
+  note: z.string().optional(),
+  reason: z.string().optional(),
+});
+
+export const BotCapabilitiesResponseSchema = z.object({
+  botProvider: BotProviderSchema,
+  transcriptionProvider: z.string().min(1),
+  realtimeWebhooksEnabled: z.boolean(),
+  modeLabel: z.string().min(1),
+  activeRealBotsCount: z.number().int().nonnegative(),
+  maxActiveRealBots: z.number().int().positive(),
+  spokenLanguages: z.array(BotSpokenLanguageCapabilitySchema),
+});
+export type BotCapabilitiesResponse = z.infer<typeof BotCapabilitiesResponseSchema>;
 
 export const RegenerateMeetingBodySchema = z
   .object({
@@ -556,6 +717,7 @@ export const SharedMeetingViewSchema = z.object({
   language: z.string().min(1),
   notesLanguage: NotesLanguageSchema.default("en"),
   translationStatus: TranslationStatusSchema.nullable().default(null),
+  botTranscriptStatus: BotTranscriptStatusSchema.nullable().default(null),
   startedAt: z.string().min(1),
   endedAt: z.string().nullable(),
   durationMs: z.number().nonnegative().nullable(),
@@ -571,6 +733,7 @@ export type SharedMeetingView = z.infer<typeof SharedMeetingViewSchema>;
 export const HealthProvidersSchema = z.object({
   stt: z.string().min(1),
   llm: z.string().min(1),
+  bot: BotProviderSchema.optional(),
 });
 export type HealthProviders = z.infer<typeof HealthProvidersSchema>;
 

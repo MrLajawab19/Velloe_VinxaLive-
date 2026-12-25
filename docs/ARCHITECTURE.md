@@ -94,12 +94,16 @@ flowchart TD
 
 ---
 
-## 3. Data Model (SQLite, Migrations `v1`–`v7`)
+- **Audio / Google Meet Bot:** `BotLifecycleManager` (`MockBotProvider` default or `RecallBotProvider` using Recall.ai v1 with `video_mixed_mp4: null`, Perfect Diarization `use_separate_streams_when_available: true`, bounded retries, polling fallback, max 1 active real bot reservation, and immediate `delete_media` cleanup), plus a standalone restricted public webhook ingress (`buildWebhookIngressApp` on `WEBHOOK_INGRESS_PORT`) exposing **only** `POST /api/webhooks/recall` with raw-body Standard Webhooks / Svix HMAC-SHA256 verification and durable SQLite deduplication (`bot_webhook_events`).
+
+## 3. Data Model (SQLite, Migrations `v1`–`v8`)
 
 Connections run with `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, and `PRAGMA journal_mode = WAL`.
 
-- `meetings`: `id` (PK), `title`, `status` (`recording` | `finalizing` | `done` | `notes_failed`), `source` (`mic` | `tab` | `both`), `is_demo` (`0` or `1`, added in `v3`), `language` (`en` | `hi` | `multi` spoken-language mode), `notes_language` (added in `v6`, default `en` — 13 fixed summary/notes language codes), `consent_at`, `started_at`, `ended_at`, `duration_ms`, `summary`, `last_notes_error` (added in `v2`), `speaker_refinement` (`pending` | `done` | `skipped` | `failed` | `NULL`, added in `v5`), `translation_status` (`pending` | `done` | `skipped` | `failed` | `NULL`, added in `v7`), `share_token` (unique nullable), `audio_path` (always `NULL` in live flows; no upload endpoint implemented), `created_at`.
-- `segments`: `id` (PK), `meeting_id` (FK cascade), `idx`, `speaker` (`Speaker N`), `start_ms`, `end_ms`, `text`, `text_en` (nullable English translation added in `v7`).
+- `meetings`: `id` (PK), `title`, `status` (`recording` | `finalizing` | `done` | `notes_failed`), `source` (`mic` | `tab` | `both` | `google_meet_bot`), `is_demo` (`0` or `1`, added in `v3`), `language` (`en` | `hi` | `multi`), `notes_language` (`v6`, default `en`), `consent_at`, `started_at`, `ended_at`, `duration_ms`, `summary`, `last_notes_error` (`v2`), `speaker_refinement` (`v5`), `translation_status` (`v7`), `bot_provider`, `bot_id`, `bot_status`, `bot_error_code`, `bot_transcript_status`, `bot_media_deletion_status`, `bot_realtime_mode` (`v8`), `share_token`, `audio_path`, `created_at`. (Google Meet URLs, access codes, participant emails, and presigned media URLs are **never** stored in SQLite.)
+- `segments`: `id` (PK), `meeting_id` (FK cascade), `idx`, `speaker` (`Speaker N`), `participant_id` (`v8`, platform participant ID), `provider_event_key` (`v8`, unique per meeting when present for durable utterance dedup), `start_ms`, `end_ms`, `text`, `text_en` (`v7`).
+- `meeting_participants` (`v8`): `(id, meeting_id, platform_participant_id, speaker_key, display_name, is_host, joined_at, left_at)` mapping stable `"Speaker N"` keys per participant ID across joins/renames without mutating manual `speaker_names` overrides.
+- `bot_webhook_events` (`v8`): `(event_id PK, bot_id, event_type, received_at)` providing restart-safe durable deduplication of delivered Recall webhook IDs.
 - `decisions`: `id` (PK), `meeting_id` (FK cascade), `text`.
 - `action_items`: `id` (PK), `meeting_id` (FK cascade), `text`, `owner`, `due`.
 - `speaker_names`: `(meeting_id, speaker)` composite PK, `display_name` (validated `/^Speaker \d+$/` key, trimmed 1–50 chars, duplicate-checked).

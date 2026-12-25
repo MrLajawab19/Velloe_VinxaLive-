@@ -168,12 +168,15 @@ Run the app locally (`npm run dev`, or with real providers configured in `.env` 
     - Search SQLite FTS for both Hindi keywords and English translated keywords without duplicate rows; ask an English Ask question about a Hindi meeting and verify sources include `[English translation: ...]` while preserving original `idx`, timestamp, and speaker name.
     - Toggle `English` / `As spoken` on `/meetings/[id]` and verify **Export Markdown** / **Export PDF** reflect the active transcript view alongside `Notes language:` and `Transcript:` metadata; verify `/shared/<token>` offers the read-only toggle without exposing private chat.
 
-## Phase 10 (Stage 4): English Transcript Translation
+## Phase 11: Vinxa Meeting Bot & Accurate Speaker Attribution
 
-38. **[Needs human check] Post-notes English translation & `English | As spoken` toggle (`/meetings/[id]`):**
-    - With real `LLM_PROVIDER=gemini` and spoken language `Hindi` or `Hindi + English (mixed)`, verify notes finish first while the Transcript header displays `Translating...` and original text, then flips automatically to `Translated to English` with the **English | As spoken** toggle (defaulting to `English`).
-    - Toggle between `English` and `As spoken` during polling or speaker renames and confirm speaker names, `[mm:ss]` timestamps, and `#seg-N` deep-link highlights remain consistent in both views.
-39. **[Needs human check] Historical translation, retry, bilingual search/Ask, export & shared toggle:**
-    - Open a historical non-English meeting without translation and click **Translate to English** (or **Retry translation** after an unavailable failure); verify English-only meetings do not show translation controls.
-    - Search SQLite FTS for both Hindi keywords and English translated keywords without duplicate rows; ask an English Ask question about a Hindi meeting and verify sources include `[English translation: ...]` while preserving original `idx`, timestamp, and speaker name.
-    - Toggle `English` / `As spoken` on `/meetings/[id]` and verify **Export Markdown** / **Export PDF** reflect the active transcript view alongside `Notes language:` and `Transcript:` metadata; verify `/shared/<token>` offers the read-only toggle without exposing private chat.
+40. **Provider connectivity & ingress isolation (`npm run check:providers -- --bot`):**
+    - Run `npm run check:providers -- --bot` (offline mock mode verifies HMAC raw-body self-test and restricted webhook ingress returning `404` for private routes without creating paid bots).
+    - With real `BOT_PROVIDER=recall`, `RECALL_API_KEY`, `RECALL_REGION`, and `RECALL_WEBHOOK_SECRET`, run `npm run check:providers -- --bot` to confirm HTTP `200` on `/api/v1/bot/?limit=1`.
+41. **Offline simulated Google Meet Bot (`/record`):**
+    - Select **Google Meet Bot**, paste `https://meet.google.com/abc-defg-hij`, check **Simulate bot locally** (or keep `BOT_PROVIDER=mock`), confirm the consent checkbox, and click **Send Vinxa Bot**.
+    - Verify `Simulated Vinxa Bot` banners appear, 3 named speakers (`Aarav Mehta`, `Priya Nair`, `Vikram Rao`) stream with overlapping timestamps intact, `speakerRefinement` stays `"skipped"`, notes generate once using display names, and exports/Ask/share reflect resolved participant names.
+42. **[Needs human check] Live 3-speaker + overlapping speech Google Meet test (`BOT_PROVIDER=recall`):**
+    - Start a restricted tunnel forwarding ONLY `PORT 4001` (`WEBHOOK_INGRESS_PORT`) and configure `PUBLIC_WEBHOOK_URL=https://<tunnel-host>` and your Recall workspace webhook URL `https://<tunnel-host>/api/webhooks/recall`.
+    - Have 3 participants join a Google Meet on separate devices (`Participant A`, `Participant B`, `Participant C`), paste the link on `/record`, accept consent, admit **Vinxa Bot** from the waiting room, speak individually and briefly talk over each other (`Participant B` overlapping `Participant C`), then click **Remove Vinxa Bot** or end the call.
+    - Verify live statuses (`Joining -> Waiting for host admission -> Recording -> Call ended -> Processing final transcript -> Ready`), preserved overlapping segments attributed accurately by platform participant name, `Provider media deleted` confirmation, and `404` on `/api/meetings` through the tunnel URL.

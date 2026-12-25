@@ -37,11 +37,11 @@ describe("SQLite database & repository", () => {
       expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(db.pragma("secure_delete", { simple: true })).toBe(1);
       expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
-      expect(db.pragma("user_version", { simple: true })).toBe(7);
+      expect(db.pragma("user_version", { simple: true })).toBe(8);
 
       // Running migrations twice must be idempotent.
       expect(() => runMigrations(db)).not.toThrow();
-      expect(db.pragma("user_version", { simple: true })).toBe(7);
+      expect(db.pragma("user_version", { simple: true })).toBe(8);
 
       const repo = createMeetingRepository(db, { audioDir });
       const created = repo.createMeeting({ source: "mic", language: "en" });
@@ -300,7 +300,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(7);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
       const cols = upgraded.pragma("table_info('meetings')") as Array<{ name: string }>;
       expect(cols.filter((c) => c.name === "speaker_refinement")).toHaveLength(1);
       expect(cols.filter((c) => c.name === "notes_language")).toHaveLength(1);
@@ -379,7 +379,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(7);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
       const repo = createMeetingRepository(upgraded, { audioDir });
       const oldRow = repo.getMeeting("old-v5-id");
       expect(oldRow).not.toBeNull();
@@ -458,7 +458,7 @@ describe("SQLite database & repository", () => {
 
     const upgraded = openDatabase(dbPath);
     try {
-      expect(upgraded.pragma("user_version", { simple: true })).toBe(7);
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
       const repo = createMeetingRepository(upgraded, { audioDir });
       const oldRow = repo.getMeeting("old-v6-hi");
       expect(oldRow).not.toBeNull();
@@ -467,6 +467,90 @@ describe("SQLite database & repository", () => {
       expect(oldRow?.translationStatus).toBeNull();
       expect(oldRow?.segments[0]?.text).toBe("रिलीज़ शुक्रवार को होगी।");
       expect(oldRow?.segments[0]?.textEn).toBeNull();
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades an existing v7 database cleanly to v8 and keeps legacy meetings compatible", () => {
+    const { dbPath, audioDir } = makeTempEnv();
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const v7Db = new Database(dbPath);
+    v7Db.exec(`
+      CREATE TABLE meetings (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source TEXT NOT NULL,
+        language TEXT NOT NULL,
+        consent_at TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        summary TEXT,
+        share_token TEXT UNIQUE,
+        audio_path TEXT,
+        created_at TEXT NOT NULL,
+        last_notes_error TEXT,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        speaker_refinement TEXT NULL,
+        notes_language TEXT NOT NULL DEFAULT 'en',
+        translation_status TEXT NULL
+      );
+      CREATE TABLE segments (
+        id TEXT PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        idx INTEGER NOT NULL,
+        speaker TEXT NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        text_en TEXT NULL
+      );
+      CREATE TABLE decisions (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL);
+      CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT, due TEXT);
+      CREATE TABLE highlights (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, at_ms INTEGER NOT NULL, label TEXT NOT NULL);
+      CREATE TABLE speaker_names (meeting_id TEXT NOT NULL, speaker TEXT NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY (meeting_id, speaker));
+      CREATE VIRTUAL TABLE search_idx USING fts5(meeting_id UNINDEXED, title, summary, segments_text, decisions_text, action_items_text);
+      CREATE TABLE chat_messages (
+        id TEXT PRIMARY KEY,
+        pair_id TEXT NOT NULL,
+        meeting_id TEXT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        mode TEXT NULL,
+        found INTEGER NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE chat_message_sources (
+        message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        meeting_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        idx INTEGER NOT NULL
+      );
+      INSERT INTO meetings (id, title, status, source, language, notes_language, translation_status, consent_at, started_at, summary, created_at)
+      VALUES ('old-v7-mic', 'Legacy Mic Sync', 'done', 'mic', 'en', 'en', 'skipped', '2026-12-03T10:00:00Z', '2026-12-03T10:00:00Z', 'Legacy mic summary.', '2026-12-03T10:00:00Z');
+      INSERT INTO segments (id, meeting_id, idx, speaker, start_ms, end_ms, text)
+      VALUES ('old-v7-seg-0', 'old-v7-mic', 0, 'Speaker 1', 0, 2000, 'Legacy mic transcript line.');
+      INSERT INTO speaker_names (meeting_id, speaker, display_name)
+      VALUES ('old-v7-mic', 'Speaker 1', 'Aarav');
+    `);
+    v7Db.pragma("user_version = 7");
+    v7Db.close();
+
+    const upgraded = openDatabase(dbPath);
+    try {
+      expect(upgraded.pragma("user_version", { simple: true })).toBe(8);
+      const repo = createMeetingRepository(upgraded, { audioDir });
+      const legacy = repo.getMeeting("old-v7-mic");
+      expect(legacy).not.toBeNull();
+      expect(legacy?.source).toBe("mic");
+      expect(legacy?.botProvider).toBeNull();
+      expect(legacy?.botStatus).toBeNull();
+      expect(legacy?.participants).toEqual([]);
+      expect(legacy?.speakerNames).toEqual({ "Speaker 1": "Aarav" });
+      expect(legacy?.segments[0]?.participantId).toBeNull();
+      expect(legacy?.segments[0]?.text).toBe("Legacy mic transcript line.");
     } finally {
       upgraded.close();
     }

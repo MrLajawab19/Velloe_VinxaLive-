@@ -157,7 +157,7 @@ docs/          PRD, architecture, privacy, dependencies, manual test & demo runb
 | `npm test`                | Run all Vitest tests (`shared`, `server`, `web`)                    |
 | `npm run build`           | Build production bundles for `shared`, `server`, and `web`          |
 | `npm run sim`             | Stream `fixtures/sample.wav` over `/ws/meetings/:id/stream`         |
-| `npm run check:providers` | Smoke-test active STT/LLM credentials without leaking keys          |
+| `npm run check:providers` | Smoke-test active STT/LLM/bot credentials without leaking keys      |
 | `npm run measure-latency` | Record p50/p95 lag sample into `docs/LATENCY.md`                    |
 | `npm run seed`            | Idempotently insert 3 demo meetings (refuses `NODE_ENV=production`) |
 
@@ -165,9 +165,10 @@ docs/          PRD, architecture, privacy, dependencies, manual test & demo runb
 
 ## Known Limitations
 
-- **Mock providers by default:** Real speech and LLM calls require configuring cloud credentials in `.env`; live cloud speech latency has not yet been benchmarked (`docs/LATENCY.md` currently holds mock replay only: `[FILL IN p50/p95 after real test]`).
+- **Mock providers by default:** Real speech, meeting-bot, and LLM calls require configuring cloud credentials in `.env`; live cloud speech latency and real multi-speaker Google Meet bot attribution have not yet been benchmarked (`docs/LATENCY.md` currently holds mock replay only: `[FILL IN p50/p95 after real test]`).
+- **Speaker attribution caveats:** Live Google Meet Bot attribution relies on separate platform participant streams (`use_separate_streams_when_available: true`) when supported; shared microphones or Google Meet Adaptive Audio may route multiple people through one participant ID, and `recallai_streaming` low-latency mode supports English only (`deepgram_streaming` requires Deepgram credentials in your Recall workspace and live verification).
 - **Audio is streamed, not stored:** Audio frames stream to the active STT provider and are never persisted to disk (`POST /api/meetings/:id/audio` is not implemented). With live cloud providers and `SPEAKER_REFINEMENT=auto`, raw 16 kHz PCM16 (~1.9 MB/min) is held temporarily in server RAM only until post-recording speaker refinement finishes or is cancelled, up to configured per-session and global caps.
-- **No user authentication:** Intended for local/single-operator hackathon use; anyone reaching the server sees the library. Do not deploy publicly without adding auth.
+- **No user authentication:** Intended for local/single-operator hackathon use; anyone reaching the main API sees the library. Real Recall webhooks isolate public tunnel traffic onto `WEBHOOK_INGRESS_PORT` (`POST /api/webhooks/recall` only).
 - **Desktop Chrome & Edge only:** Live capture relies on `AudioWorklet` and Chrome/Edge tab audio (`getDisplayMedia`); unsupported browsers see an incompatibility notice (Demo Mode remains usable).
 - **Unbuilt stretch/secondary adapters:** `whisper-local` sidecar (`apps/stt-sidecar`), `assemblyai` / `azure` STT adapters, highlights UI/persistence, webhook action-item push, semantic/vector-embedding search (Ask uses SQLite FTS5 keyword + overlap retrieval), and multi-language auto-translation are not built.
 

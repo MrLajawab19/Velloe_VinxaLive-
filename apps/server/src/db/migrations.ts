@@ -156,6 +156,47 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 8,
+    name: "add_meeting_bot_and_participants",
+    up: (db) => {
+      db.exec(`
+        ALTER TABLE meetings ADD COLUMN bot_provider TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN bot_id TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN bot_status TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN bot_error_code TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN bot_transcript_status TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN bot_media_deletion_status TEXT NULL;
+        ALTER TABLE meetings ADD COLUMN bot_realtime_mode INTEGER NOT NULL DEFAULT 0;
+
+        ALTER TABLE segments ADD COLUMN participant_id TEXT NULL;
+        ALTER TABLE segments ADD COLUMN provider_event_key TEXT NULL;
+
+        CREATE TABLE meeting_participants (
+          id TEXT PRIMARY KEY,
+          meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+          platform_participant_id TEXT NOT NULL,
+          speaker_key TEXT NOT NULL,
+          display_name TEXT NULL,
+          is_host INTEGER NOT NULL DEFAULT 0,
+          joined_at TEXT NULL,
+          left_at TEXT NULL,
+          UNIQUE (meeting_id, platform_participant_id)
+        );
+
+        CREATE TABLE bot_webhook_events (
+          event_id TEXT PRIMARY KEY,
+          bot_id TEXT NULL,
+          event_type TEXT NOT NULL,
+          received_at TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX idx_meetings_bot_id ON meetings(bot_id) WHERE bot_id IS NOT NULL;
+        CREATE UNIQUE INDEX idx_segments_meeting_provider_key ON segments(meeting_id, provider_event_key) WHERE provider_event_key IS NOT NULL;
+        CREATE INDEX idx_meeting_participants_meeting ON meeting_participants(meeting_id);
+      `);
+    },
+  },
 ];
 
 /**

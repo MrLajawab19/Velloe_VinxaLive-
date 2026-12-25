@@ -4,7 +4,18 @@ import {
   SPOKEN_LANGUAGES,
 } from "@vinxa/shared";
 import { z } from "zod";
+import { Writable } from "node:stream";
 import { findOverriddenEnvVars, loadEnv, type ServerEnv } from "../apps/server/src/env.js";
+import { scrubRecallSecrets } from "../apps/server/src/bot/recall-bot.js";
+import { BotLifecycleManager } from "../apps/server/src/bot/manager.js";
+import { buildWebhookIngressApp } from "../apps/server/src/bot/webhook-ingress.js";
+import {
+  createStandardWebhookHeaders,
+  verifyRecallWebhookSignature,
+} from "../apps/server/src/bot/webhook-security.js";
+import { openDatabase } from "../apps/server/src/db/connection.js";
+import { createMeetingRepository } from "../apps/server/src/db/repository.js";
+import { NotesJobManager } from "../apps/server/src/notes/pipeline.js";
 import { buildTranscriptPrompts } from "../apps/server/src/notes/prompts.js";
 import { DeepgramRefinementClient } from "../apps/server/src/providers/deepgram-refinement.js";
 import {
@@ -183,6 +194,7 @@ async function runCheck(): Promise<number> {
   const debug = args.includes("--debug");
   const refinement = args.includes("--refinement");
   const checkLanguages = args.includes("--languages");
+  const checkBot = args.includes("--bot");
   const overriddenVars = findOverriddenEnvVars(ENV_CONFLICT_CHECK_KEYS);
 
   let env: ServerEnv;
@@ -523,6 +535,135 @@ async function runCheck(): Promise<number> {
         notesController.abort();
       }
     }
+  }
+
+  // 5. Optional --bot capability, webhook signature, ingress isolation, and Recall API check (NO paid bot created)
+  if (checkBot) {
+    const testSecret =
+      env.RECALL_WEBHOOK_SECRET.trim() || "whsec_dGVzdF9zZWNyZXRfZm9yX3ZpbnhhX2NoZWNr";
+    const samplePayload = Buffer.from(
+      JSON.stringify({ event: "bot.in_call_recording", data: { bot: { id: "self-test" } } }),
+      "utf8",
+    );
+    const signedHeaders = createStandardWebhookHeaders({
+      secret: testSecret,
+      rawBody: samplePayload,
+    });
+    const validCheck = verifyRecallWebhookSignature({
+      headers: signedHeaders,
+      rawBody: samplePayload,
+      secret: testSecret,
+    });
+    const tamperedCheck = verifyRecallWebhookSignature({
+      headers: signedHeaders,
+      rawBody: Buffer.from(`${samplePayload.toString("utf8")} `, "utf8"),
+      secret: testSecret,
+    });
+
+    if (!validCheck.ok || tamperedCheck.ok) {
+      console.log("Bot Webhook Signature Self-Test: FAIL");
+      hasFailure = true;
+    } else {
+      console.log("Bot Webhook Signature Self-Test: OK (raw-body HMAC + tamper reject verified)");
+    }
+
+    // Verify restricted ingress isolation in memory without binding network sockets
+    const checkDb = openDatabase(":memory:");
+    const checkRepo = createMeetingRepository(checkDb, { audioDir: "./data/audio" });
+    const checkNotes = new NotesJobManager({
+      repo: checkRepo,
+      getLlmProvider: () => new MockLlmProvider(),
+      isDbOpen: () => checkDb.open,
+    });
+    const checkBotManager = new BotLifecycleManager({
+      repo: checkRepo,
+      notesManager: checkNotes,
+      getRealBotProvider: () => null,
+      isDbOpen: () => checkDb.open,
+    });
+    const ingress = await buildWebhookIngressApp({
+      botManager: checkBotManager,
+      webhookSecret: testSecret,
+      loggerStream: new Writable({
+        write(_chunk, _enc, cb) {
+          cb();
+        },
+      }),
+    });
+    try {
+      const blockedMeetingRes = await ingress.inject({ method: "GET", url: "/api/meetings" });
+      const blockedAskRes = await ingress.inject({ method: "POST", url: "/api/ask", payload: {} });
+      const blockedHealthRes = await ingress.inject({ method: "GET", url: "/api/health" });
+      const badWebhookRes = await ingress.inject({
+        method: "POST",
+        url: "/api/webhooks/recall",
+        headers: { "content-type": "application/json" },
+        payload: "{}",
+      });
+      if (
+        blockedMeetingRes.statusCode === 404 &&
+        blockedAskRes.statusCode === 404 &&
+        blockedHealthRes.statusCode === 404 &&
+        badWebhookRes.statusCode === 401
+      ) {
+        console.log(
+          `Bot Restricted Ingress Check: OK (private routes return 404; unsigned webhook returns 401)`,
+        );
+      } else {
+        console.log("Bot Restricted Ingress Check: FAIL");
+        hasFailure = true;
+      }
+    } finally {
+      await ingress.close();
+      await checkBotManager.shutdown(500);
+      await checkNotes.shutdown(500);
+      checkDb.close();
+    }
+
+    if (env.BOT_PROVIDER === "mock") {
+      console.log(
+        `Bot (mock): mock mode active (no Recall API call made; RECALL_REGION=${env.RECALL_REGION})`,
+      );
+    } else {
+      const botController = new AbortController();
+      const botTimer = setTimeout(() => botController.abort(), 15_000);
+      try {
+        const res = await fetch(`https://${env.RECALL_REGION}.recall.ai/api/v1/bot/?limit=1`, {
+          method: "GET",
+          headers: {
+            Authorization: `Token ${env.RECALL_API_KEY}`,
+            Accept: "application/json",
+          },
+          redirect: "error",
+          signal: botController.signal,
+        });
+        if (res.ok) {
+          const webhookMode = env.PUBLIC_WEBHOOK_URL.trim()
+            ? "live webhook URL configured"
+            : "post-meeting polling only (no PUBLIC_WEBHOOK_URL)";
+          console.log(
+            `Bot (recall region=${env.RECALL_REGION}, stt=${env.RECALL_TRANSCRIPTION_PROVIDER}): OK (HTTP ${res.status}, ${webhookMode}, zero paid bots created)`,
+          );
+        } else {
+          console.log(`Bot (recall region=${env.RECALL_REGION}): FAIL (HTTP ${res.status})`);
+          hasFailure = true;
+        }
+      } catch (err) {
+        const errorClass = err instanceof Error ? err.name || "Error" : "Error";
+        const safeMsg = scrubRecallSecrets(
+          err instanceof Error ? err.message : errorClass,
+          env.RECALL_API_KEY,
+        );
+        console.log(`Bot (recall region=${env.RECALL_REGION}): FAIL (${errorClass}: ${safeMsg})`);
+        hasFailure = true;
+      } finally {
+        clearTimeout(botTimer);
+        botController.abort();
+      }
+    }
+    console.log(
+      "Note: connectivity and signature checks do not verify live Google Meet join or multi-speaker attribution; run a live 3-speaker Google Meet test per docs/MANUAL_TEST.md.",
+    );
   }
 
   return hasFailure ? 1 : 0;

@@ -1,10 +1,13 @@
 import {
   type ApiError,
+  type BotCapabilitiesResponse,
   buildMeetingMarkdown,
+  CreateBotMeetingBodySchema,
   CreateMeetingBodySchema,
   ExportTranscriptQuerySchema,
   formatNotesLanguageLabel,
   hasCompleteEnglishTranslation,
+  isBotMeetingUnfinished,
   isPdfNotesLanguageSupported,
   type LanguagesResponse,
   MeetingIdParamsSchema,
@@ -24,6 +27,12 @@ import {
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodError } from "zod";
 import { AskRateLimiter } from "../ask/ask.js";
+import {
+  type BotLifecycleManager,
+  BotLimitReachedError,
+  BotValidationError,
+} from "../bot/manager.js";
+import { RecallApiError, scrubRecallSecrets } from "../bot/recall-bot.js";
 import { type MeetingRepository, MeetingValidationError } from "../db/repository.js";
 import { generateMeetingPdfBuffer, PdfUnsupportedLanguageError } from "../export/pdf.js";
 import type { NotesJobManager } from "../notes/pipeline.js";
@@ -58,9 +67,14 @@ export function registerMeetingRoutes(
   repo: MeetingRepository,
   options: {
     publicBaseUrl: string;
+    webOrigin?: string;
     notesManager: NotesJobManager;
     refinementManager?: SpeakerRefinementManager;
     translationManager?: TranslationJobManager;
+    botManager?: BotLifecycleManager;
+    getBotCapabilities?: () => BotCapabilitiesResponse;
+    botNow?: () => number;
+    botRateLimitMax?: number;
     getLlmProvider?: (meeting: { isDemo: boolean }) => LlmProvider;
     translateNow?: () => number;
     translateRateLimitMax?: number;
@@ -71,6 +85,30 @@ export function registerMeetingRoutes(
   const translateLimiter = new AskRateLimiter({
     maxRequests: options.translateRateLimitMax,
     now: options.translateNow,
+  });
+  const botLimiter = new AskRateLimiter({
+    maxRequests: options.botRateLimitMax ?? 5,
+    now: options.botNow,
+  });
+
+  app.get("/api/bot/capabilities", async () => {
+    if (options.getBotCapabilities) {
+      return options.getBotCapabilities();
+    }
+    return {
+      botProvider: "mock",
+      transcriptionProvider: "mock",
+      realtimeWebhooksEnabled: false,
+      modeLabel: "Simulated Bot (Offline Mock)",
+      activeRealBotsCount: 0,
+      maxActiveRealBots: 1,
+      spokenLanguages: SPOKEN_LANGUAGES.map((code) => ({
+        code,
+        label: SPOKEN_LANGUAGE_META[code].label,
+        enabled: true,
+        note: "Simulated bot playback (mock provider).",
+      })),
+    } satisfies BotCapabilitiesResponse;
   });
   app.get("/api/languages", async (): Promise<LanguagesResponse> => {
     const spokenLanguages = SPOKEN_LANGUAGES.map((code) => {
@@ -127,6 +165,193 @@ export function registerMeetingRoutes(
       isDemo: parsed.data.demo,
     });
     return reply.code(201).send({ id: meeting.id });
+  });
+
+  app.post("/api/meetings/bot", async (request, reply) => {
+    const parsed = CreateBotMeetingBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(parsed.error));
+    }
+
+    const rate = botLimiter.consume();
+    if (!rate.allowed) {
+      reply.header("Retry-After", String(rate.retryAfterSeconds));
+      return sendApiError(
+        reply,
+        429,
+        "rate_limited",
+        `Too many bot requests right now. Retry in ${rate.retryAfterSeconds} seconds.`,
+      );
+    }
+
+    if (!options.botManager) {
+      return sendApiError(reply, 503, "bot_unavailable", "Meeting bot manager is not configured");
+    }
+
+    const caps = options.getBotCapabilities?.();
+    if (!parsed.data.demo && caps && caps.botProvider === "recall") {
+      const langCap = caps.spokenLanguages.find((l) => l.code === parsed.data.language);
+      if (langCap && !langCap.enabled) {
+        return sendApiError(
+          reply,
+          400,
+          "unsupported_language",
+          langCap.reason ??
+            `Spoken language "${parsed.data.language}" is disabled for Google Meet Bot`,
+        );
+      }
+    }
+
+    try {
+      const result = await options.botManager.startBotMeeting({
+        meetingUrl: parsed.data.meetingUrl,
+        language: parsed.data.language,
+        notesLanguage: parsed.data.notesLanguage,
+        demo: parsed.data.demo,
+      });
+      return reply.code(201).send(result);
+    } catch (err) {
+      if (err instanceof BotLimitReachedError) {
+        return sendApiError(reply, 409, "bot_limit_reached", err.message);
+      }
+      if (err instanceof BotValidationError) {
+        return sendApiError(reply, 400, "validation_error", err.message);
+      }
+      if (err instanceof RecallApiError) {
+        const status = err.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500 ? 400 : 502;
+        return sendApiError(reply, status, "bot_provider_error", scrubRecallSecrets(err.message));
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/meetings/:id/bot", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+    if (meeting.source !== "google_meet_bot") {
+      return sendApiError(reply, 400, "invalid_source", "Meeting is not a meeting-bot session");
+    }
+
+    return {
+      id: meeting.id,
+      status: meeting.status,
+      botProvider: meeting.botProvider,
+      botStatus: meeting.botStatus,
+      botErrorCode: meeting.botErrorCode,
+      botTranscriptStatus: meeting.botTranscriptStatus,
+      botMediaDeletionStatus: meeting.botMediaDeletionStatus,
+      botRealtimeMode: meeting.botRealtimeMode,
+      participants: meeting.participants,
+    };
+  });
+
+  app.post("/api/meetings/:id/bot/leave", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+    if (meeting.source !== "google_meet_bot") {
+      return sendApiError(reply, 400, "invalid_source", "Meeting is not a meeting-bot session");
+    }
+    if (!options.botManager) {
+      return sendApiError(reply, 503, "bot_unavailable", "Meeting bot manager is not configured");
+    }
+
+    const res = await options.botManager.leaveBotMeeting(params.data.id);
+    return { id: params.data.id, botStatus: res.botStatus };
+  });
+
+  app.post("/api/meetings/:id/bot/retry-media-delete", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+    if (meeting.source !== "google_meet_bot") {
+      return sendApiError(reply, 400, "invalid_source", "Meeting is not a meeting-bot session");
+    }
+    if (!options.botManager) {
+      return sendApiError(reply, 503, "bot_unavailable", "Meeting bot manager is not configured");
+    }
+
+    const res = await options.botManager.retryMediaDeletion(params.data.id);
+    return { id: params.data.id, botMediaDeletionStatus: res.status };
+  });
+
+  app.get("/api/meetings/:id/bot/events", async (request, reply) => {
+    const params = MeetingIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
+    }
+
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+    if (meeting.source !== "google_meet_bot" || !options.botManager) {
+      return sendApiError(reply, 400, "invalid_source", "Meeting does not have a live bot stream");
+    }
+
+    reply.hijack();
+    const res = reply.raw;
+    const allowOrigin = options.webOrigin ?? "*";
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "Access-Control-Allow-Origin": allowOrigin,
+    });
+
+    const writeEvent = (eventName: string, data: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    writeEvent("snapshot", {
+      botStatus: meeting.botStatus,
+      botTranscriptStatus: meeting.botTranscriptStatus,
+      botErrorCode: meeting.botErrorCode,
+      botMediaDeletionStatus: meeting.botMediaDeletionStatus,
+      participants: meeting.participants,
+      speakerNames: meeting.speakerNames,
+      segments: meeting.segments,
+    });
+
+    const unsubscribe = options.botManager.subscribeLiveEvents(meeting.id, (ev) => {
+      writeEvent(ev.type, ev);
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(": keepalive\n\n");
+      }
+    }, 15_000);
+    keepalive.unref?.();
+
+    request.raw.on("close", () => {
+      clearInterval(keepalive);
+      unsubscribe();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    });
   });
 
   app.get("/api/meetings", async () => {
@@ -199,6 +424,7 @@ export function registerMeetingRoutes(
       meeting.status === "recording" ||
       meeting.status === "finalizing" ||
       meeting.speakerRefinement === "pending" ||
+      isBotMeetingUnfinished(meeting) ||
       options.refinementManager?.isRunning(meetingId) ||
       options.notesManager.isRunning(meetingId)
     ) {
@@ -289,6 +515,7 @@ export function registerMeetingRoutes(
       meeting.status === "recording" ||
       meeting.status === "finalizing" ||
       meeting.speakerRefinement === "pending" ||
+      isBotMeetingUnfinished(meeting) ||
       options.notesManager.isRunning(meetingId) ||
       options.refinementManager?.isRunning(meetingId) ||
       meeting.translationStatus === "pending" ||
@@ -332,6 +559,19 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 400, "validation_error", formatZodError(params.error));
     }
 
+    const meeting = repo.getMeeting(params.data.id);
+    if (!meeting) {
+      return sendApiError(reply, 404, "not_found", "Meeting not found");
+    }
+    if (isBotMeetingUnfinished(meeting)) {
+      return sendApiError(
+        reply,
+        409,
+        "invalid_state",
+        "Wait until final bot transcript reconciliation finishes before sharing.",
+      );
+    }
+
     const token = repo.createShareToken(params.data.id);
     if (!token) {
       return sendApiError(reply, 404, "not_found", "Meeting not found");
@@ -365,7 +605,13 @@ export function registerMeetingRoutes(
     }
 
     const view = repo.getMeetingByShareToken(params.data.token);
-    if (!view) {
+    if (
+      !view ||
+      (view.source === "google_meet_bot" &&
+        (view.status === "recording" ||
+          view.botTranscriptStatus === "pending" ||
+          view.botTranscriptStatus === "processing"))
+    ) {
       return sendApiError(reply, 404, "not_found", "Shared meeting not found");
     }
 
@@ -388,12 +634,12 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 404, "not_found", "Meeting not found");
     }
 
-    if (meeting.status === "recording") {
+    if (meeting.status === "recording" || isBotMeetingUnfinished(meeting)) {
       return sendApiError(
         reply,
         409,
         "invalid_state",
-        "Stop recording before exporting this meeting.",
+        "Stop recording and finish transcript processing before exporting this meeting.",
       );
     }
 
@@ -444,12 +690,12 @@ export function registerMeetingRoutes(
       return sendApiError(reply, 404, "not_found", "Meeting not found");
     }
 
-    if (meeting.status === "recording") {
+    if (meeting.status === "recording" || isBotMeetingUnfinished(meeting)) {
       return sendApiError(
         reply,
         409,
         "invalid_state",
-        "Stop recording before exporting this meeting.",
+        "Stop recording and finish transcript processing before exporting this meeting.",
       );
     }
 
@@ -525,6 +771,7 @@ export function registerMeetingRoutes(
     options.refinementManager?.cancel(meetingId);
     options.notesManager.cancel(meetingId);
     options.translationManager?.cancel(meetingId);
+    await options.botManager?.cancelAndCleanupForDelete(meetingId);
 
     const deleted = await repo.hardDeleteMeeting(meetingId);
     if (!deleted) {

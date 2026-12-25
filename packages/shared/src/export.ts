@@ -82,6 +82,8 @@ export function formatSourceLabel(source: MeetingSource): string {
       return "Browser tab";
     case "both":
       return "Mic + Tab";
+    case "google_meet_bot":
+      return "Google Meet Bot";
   }
 }
 
@@ -348,6 +350,11 @@ export function buildMeetingMarkdown(
     `- **Language:** ${neutralizeMarkdownText(languageDisplay)}`,
     `- **Notes language:** ${neutralizeMarkdownText(notesLanguageDisplay)}`,
     `- **Transcript:** ${transcriptLabel}`,
+    ...(meeting.botTranscriptStatus === "incomplete"
+      ? [
+          `- **Transcript status:** Incomplete (final provider artifact unavailable; preserved live segments)`,
+        ]
+      : []),
     "",
     "## Summary",
     "",

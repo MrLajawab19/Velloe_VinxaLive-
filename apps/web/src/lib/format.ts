@@ -53,6 +53,9 @@ export function formatProviderBadge(providers: HealthProviders): {
 const REFINEMENT_CONSENT_NOTE =
   "With live cloud providers, recording audio is sent to the speech provider a second time after Stop to refine speaker labels, is held only in server memory until that finishes, and is never stored by this app.";
 
+const BOT_CONSENT_NOTE =
+  'Vinxa Bot will join your Google Meet call visibly as "Vinxa Bot" (the host may need to admit it from the waiting room), capture audio and transcripts, and process them through external providers unless running in simulated mode. Everyone in the call must be informed and agree before dispatching the bot.';
+
 /**
  * Returns source-specific plain-language consent text required before capture.
  */
@@ -64,6 +67,8 @@ export function getConsentCopy(source: MeetingSource): string {
       return `Audio from the shared browser tab (including other participants' voices) will be recorded and transcribed live. Everyone in the call must know and agree before recording starts. ${REFINEMENT_CONSENT_NOTE}`;
     case "both":
       return `Audio from both your microphone and the shared browser tab (including other participants' voices) will be recorded and transcribed live. Everyone in the call must know and agree before recording starts. ${REFINEMENT_CONSENT_NOTE}`;
+    case "google_meet_bot":
+      return BOT_CONSENT_NOTE;
   }
 }
 
@@ -74,6 +79,9 @@ export function formatActiveSourceLabel(
   source: MeetingSource,
   active?: { mic: boolean; tab: boolean },
 ): string {
+  if (source === "google_meet_bot") {
+    return "Google Meet Bot";
+  }
   if (active) {
     if (active.mic && active.tab) {
       return "Mic + Tab";

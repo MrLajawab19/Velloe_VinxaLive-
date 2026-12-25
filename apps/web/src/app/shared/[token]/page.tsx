@@ -155,6 +155,7 @@ export default async function SharedMeetingPage({
           speakerNames={meeting.speakerNames}
           hasCompleteTranslation={hasCompleteEnglishTranslation(meeting)}
           translationStatus={meeting.translationStatus}
+          botTranscriptStatus={meeting.botTranscriptStatus}
         />
       </article>
     </main>

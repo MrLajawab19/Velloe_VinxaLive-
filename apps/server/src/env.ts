@@ -62,6 +62,38 @@ export const LlmProviderNameSchema = z.enum([
   "gemini",
 ]);
 
+export const BotProviderNameSchema = z.enum(["mock", "recall"]);
+export const RecallRegionSchema = z.enum([
+  "us-west-2",
+  "us-east-1",
+  "eu-central-1",
+  "ap-northeast-1",
+]);
+export const RecallTranscriptionProviderSchema = z.enum([
+  "recallai_streaming",
+  "deepgram_streaming",
+]);
+
+const boolFromEnv = (defaultValue: boolean) =>
+  z.preprocess((val) => {
+    if (val === undefined || val === "") {
+      return defaultValue;
+    }
+    if (typeof val === "boolean") {
+      return val;
+    }
+    if (typeof val === "string") {
+      const lower = val.trim().toLowerCase();
+      if (lower === "true" || lower === "1" || lower === "yes") {
+        return true;
+      }
+      if (lower === "false" || lower === "0" || lower === "no") {
+        return false;
+      }
+    }
+    return val;
+  }, z.boolean());
+
 const REAL_CLOUD_LLM_PROVIDERS = new Set(["gemini", "openai", "anthropic"]);
 
 export const EnvSchema = z
@@ -95,6 +127,37 @@ export const EnvSchema = z
       z.coerce.number().int().min(1).max(2048).default(256),
     ),
     WEBHOOK_SIGNING_SECRET: z.string().default(""),
+    BOT_PROVIDER: z.preprocess(emptyToUndefined, BotProviderNameSchema.default("mock")),
+    BOT_NAME: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(64).default("Vinxa Bot")),
+    RECALL_API_KEY: z.string().default(""),
+    RECALL_REGION: z.preprocess(emptyToUndefined, RecallRegionSchema.default("us-west-2")),
+    RECALL_WEBHOOK_SECRET: z.string().default(""),
+    RECALL_TRANSCRIPTION_PROVIDER: z.preprocess(
+      emptyToUndefined,
+      RecallTranscriptionProviderSchema.default("recallai_streaming"),
+    ),
+    PUBLIC_WEBHOOK_URL: z.preprocess(normalizeLlmEndpoint, z.string().default("")),
+    WEBHOOK_INGRESS_PORT: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(1).max(65535).default(4001),
+    ),
+    BOT_WAITING_ROOM_TIMEOUT_SEC: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(30).max(3600).default(600),
+    ),
+    BOT_NOONE_JOINED_TIMEOUT_SEC: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(30).max(3600).default(300),
+    ),
+    BOT_INACTIVITY_TIMEOUT_SEC: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(10).max(3600).default(600),
+    ),
+    BOT_AUTO_DELETE_MEDIA: boolFromEnv(true),
+    BOT_RATE_LIMIT_PER_MIN: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(1).max(60).default(5),
+    ),
   })
   .superRefine((data, ctx) => {
     if (data.STT_PROVIDER === "deepgram" && !data.STT_API_KEY.trim()) {
@@ -130,6 +193,48 @@ export const EnvSchema = z
           code: z.ZodIssueCode.custom,
           path: ["LLM_ENDPOINT"],
           message: "LLM_ENDPOINT must be a valid URL when specified",
+        });
+      }
+    }
+
+    const publicWebhook = data.PUBLIC_WEBHOOK_URL.trim();
+    if (publicWebhook.length > 0) {
+      let parsedWebhookUrl: URL | null = null;
+      try {
+        parsedWebhookUrl = new URL(publicWebhook);
+      } catch {
+        parsedWebhookUrl = null;
+      }
+      if (!parsedWebhookUrl || parsedWebhookUrl.protocol !== "https:") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["PUBLIC_WEBHOOK_URL"],
+          message: "PUBLIC_WEBHOOK_URL must be a valid https:// URL when specified",
+        });
+      }
+    }
+
+    if (data.BOT_PROVIDER === "recall") {
+      if (!data.RECALL_API_KEY.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["RECALL_API_KEY"],
+          message: "RECALL_API_KEY is required when BOT_PROVIDER=recall",
+        });
+      }
+      if (!data.RECALL_WEBHOOK_SECRET.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["RECALL_WEBHOOK_SECRET"],
+          message:
+            "RECALL_WEBHOOK_SECRET is required when BOT_PROVIDER=recall (copy workspace verification secret from Recall dashboard)",
+        });
+      }
+      if (data.WEBHOOK_INGRESS_PORT === data.PORT) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["WEBHOOK_INGRESS_PORT"],
+          message: "WEBHOOK_INGRESS_PORT must differ from main API PORT to isolate public ingress",
         });
       }
     }

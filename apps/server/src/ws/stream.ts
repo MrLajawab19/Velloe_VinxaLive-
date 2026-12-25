@@ -123,6 +123,14 @@ export function registerMeetingStreamRoute(
         if (!meeting) {
           return sendApiError(reply, 404, "not_found", "Meeting not found");
         }
+        if (meeting.source === "google_meet_bot") {
+          return sendApiError(
+            reply,
+            409,
+            "invalid_state",
+            "Meeting-bot recordings are transcribed via the bot provider and cannot use the browser audio stream.",
+          );
+        }
         if (meeting.status !== "recording") {
           return sendApiError(
             reply,
@@ -157,7 +165,7 @@ export function registerMeetingStreamRoute(
       activeStreams.add(meetingId);
 
       const existing = repo.getMeeting(meetingId);
-      if (!existing || existing.status !== "recording") {
+      if (!existing || existing.status !== "recording" || existing.source === "google_meet_bot") {
         activeStreams.delete(meetingId);
         socket.close(1008, "Meeting not recording");
         return;

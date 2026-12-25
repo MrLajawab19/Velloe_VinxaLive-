@@ -35,4 +35,6 @@ Leads moving between calls lack time to take minutes, verify owners, or search p
 
 ---
 
+- **Google Meet Bot with participant-stream speaker attribution (Phase 11):** Visible `"Vinxa Bot"` join/waiting-room lifecycle (`BOT_PROVIDER=recall` with offline `MockBotProvider` default), stable `Speaker N` mapping with resolved display names across transcripts, notes, exports, Ask, and `/shared/[token]`, restricted webhook ingress, and Recall media cleanup.
+
 **Sign-Off:** Product Lead: `_____________________` · Mentor: `_____________________` · Date: `_____________`

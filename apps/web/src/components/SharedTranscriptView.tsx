@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  type BotTranscriptStatus,
   formatTranscriptLineParts,
   type MeetingSegment,
   type SpeakerNameMap,
@@ -13,6 +14,7 @@ export interface SharedTranscriptViewProps {
   speakerNames: SpeakerNameMap;
   hasCompleteTranslation: boolean;
   translationStatus: TranslationStatus | null;
+  botTranscriptStatus?: BotTranscriptStatus | null;
 }
 
 export function SharedTranscriptView({
@@ -20,6 +22,7 @@ export function SharedTranscriptView({
   speakerNames,
   hasCompleteTranslation,
   translationStatus,
+  botTranscriptStatus = null,
 }: SharedTranscriptViewProps) {
   const [view, setView] = useState<"en" | "original">(hasCompleteTranslation ? "en" : "original");
 
@@ -38,6 +41,11 @@ export function SharedTranscriptView({
           {!hasCompleteTranslation && translationStatus === "pending" && (
             <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800">
               Translating...
+            </span>
+          )}
+          {botTranscriptStatus === "incomplete" && (
+            <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900">
+              Incomplete transcript (live segments preserved)
             </span>
           )}
         </div>
